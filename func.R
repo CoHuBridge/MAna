@@ -1,69 +1,255 @@
+##MAna - R functions for Metagenomic Analyses and visualization
+##Usage: source("func.R")
+##
+##Standard input of the analysis functions is a profile table (rows = samples,
+##  columns = variables, rows/columns named) plus a factor of the same length,
+##  the profile being a data.frame and the categorical variables factor/ordered.
+####ATTENTION: formal arguments such as `factor` and `subset` deliberately share
+##  names with base R functions (classic ecological stack convention, see
+##  README.md). Every call to a function that could be shadowed is explicitly
+##  qualified with base::/stats::, so nothing here depends on the function
+##  lookup rules.
+####ATTENTION: required libraries (vegan, ggplot2, ggpubr, igraph, foreach,
+##  doParallel, perm) are checked at call time with requireNamespace(); only
+##  install what the functions you use actually need.
+
+##Internal helpers ----------------------------------------------------------
+
+need.packages <- function(packages) {
+  ##Stop with an actionable message when a suggested package is missing
+  for (p in packages) {
+    if (!requireNamespace(p, quietly = TRUE)) {
+      stop("package '", p, "' is required here; install it with install.packages(\"",
+           p, "\")", call. = FALSE)
+    }
+  }
+  invisible(TRUE)
+}
+
+check.profile <- function(df, arg = "df") {
+  ##Validate the standard profile table (rows = samples, columns = variables)
+  if (!is.data.frame(df)) {
+    stop(arg, " must be a data.frame", call. = FALSE)
+  }
+  if (nrow(df) == 0 || ncol(df) == 0) {
+    stop(arg, " must have at least one row and one column", call. = FALSE)
+  }
+  if (is.null(colnames(df)) || any(colnames(df) == "") || anyDuplicated(colnames(df)) > 0) {
+    stop(arg, " must have unique, non-empty column names (variable IDs)", call. = FALSE)
+  }
+  if (!all(vapply(df, is.numeric, logical(1)))) {
+    stop(arg, " must have numeric columns only (the profile convention, see README.md)", call. = FALSE)
+  }
+  if (anyNA(df)) {
+    warning(arg, " contains NA values; statistics may drop them or fail", call. = FALSE)
+  }
+  invisible(df)
+}
+
+check.factor <- function(factor, n = NULL, arg = "factor", reserved = NULL) {
+  ##Validate a grouping factor; `reserved` guards result column name collisions
+  if (!is.factor(factor)) {
+    stop(arg, " must be a factor or ordered factor (the input convention, see README.md)",
+         call. = FALSE)
+  }
+  if (!is.null(n) && length(factor) != n) {
+    stop(arg, " must have length ", n, ", got ", length(factor), call. = FALSE)
+  }
+  if (!is.null(reserved) && any(levels(factor) %in% reserved)) {
+    stop(arg, " has level names colliding with reserved result columns: ",
+         paste(intersect(levels(factor), reserved), collapse = ", "), call. = FALSE)
+  }
+  invisible(factor)
+}
+
+p.signif <- function(p) {
+  ##Significance stars shared by every annotation table (ns / * / ** / ***)
+  out <- rep(NA_character_, length(p))
+  out[!is.na(p) & p >= 0.05] <- "ns"
+  out[!is.na(p) & p >= 0.01 & p < 0.05] <- "*"
+  out[!is.na(p) & p >= 0.001 & p < 0.01] <- "**"
+  out[!is.na(p) & p < 0.001] <- "***"
+  out
+}
+
+group.means <- function(x, factor) {
+  ##Per-level means named by the factor levels; empty levels give NA, not NaN
+  vapply(levels(factor), function(lv) {
+    sel <- !is.na(factor) & factor == lv
+    if (!any(sel)) NA_real_ else mean(x[sel])
+  }, numeric(1))
+}
+
+log2.fold.change <- function(df, factor) {
+  ##log2 ratio of group means (levels(factor)[1] / levels(factor)[2]) per column
+  ####ATTENTION: zero group means return Inf (numerator > 0) or NA (both zero)
+  ##  with a warning - never a silent NaN.
+  lv <- levels(factor)
+  sel1 <- !is.na(factor) & factor == lv[1]
+  sel2 <- !is.na(factor) & factor == lv[2]
+  m1 <- vapply(df, function(x) mean(x[sel1]), numeric(1))
+  m2 <- vapply(df, function(x) mean(x[sel2]), numeric(1))
+  out <- log2(m1 / m2)
+  both.zero <- !is.na(m1) & !is.na(m2) & m1 == 0 & m2 == 0
+  out[both.zero] <- NA_real_
+  zero.den <- !is.na(m2) & m2 == 0
+  if (any(zero.den)) {
+    warning("log2 fold change: ", sum(zero.den), " feature(s) have zero mean in group '",
+            lv[2], "'; Inf returned where group '", lv[1], "' mean > 0, NA where both are zero",
+            call. = FALSE)
+  }
+  out
+}
+
+row.subset <- function(x, keep) {
+  ##Keep rows of a table (or elements of a vector) by a logical vector
+  if (is.data.frame(x) || is.matrix(x)) {
+    if (length(keep) != nrow(x)) {
+      stop("factor length (", length(keep), ") does not match the number of rows of the table (",
+           nrow(x), ")", call. = FALSE)
+    }
+    return(x[keep, , drop = FALSE])
+  }
+  if (length(keep) != length(x)) {
+    stop("factor length (", length(keep), ") does not match the length of the element (",
+         length(x), ")", call. = FALSE)
+  }
+  x[keep]
+}
+
+default.ncore <- function() {
+  ##Default worker count: option "mc.cores", else all cores but one
+  n <- getOption("mc.cores")
+  if (!is.null(n)) {
+    return(max(1L, as.integer(n)[1]))
+  }
+  n <- parallel::detectCores()
+  if (is.na(n)) {
+    n <- 1L
+  }
+  max(1L, n - 1L)
+}
+
+make.cluster <- function(ncore = default.ncore()) {
+  ##Start a PSOCK cluster and register it as the foreach backend
+  ncore <- as.integer(ncore)[1]
+  if (is.na(ncore) || ncore < 1) {
+    stop("ncore must be a positive integer", call. = FALSE)
+  }
+  cl <- parallel::makeCluster(ncore)
+  doParallel::registerDoParallel(cl)
+  cl
+}
+
+stop.cluster <- function(cl) {
+  ##Stop the cluster and restore the sequential foreach backend
+  parallel::stopCluster(cl)
+  foreach::registerDoSEQ()
+  invisible(NULL)
+}
+
+##Analysis functions (alphabetical) -----------------------------------------
+
+##ancova.test: feature-wise ANCOVA, testing `factor` with covariates `covar`
+##Usage: ancova.test(df, factor, covar, trim = TRUE)
+##`covar` is a character vector of covariate names resolved where the functions
+##  are defined (usually the global environment).
 ancova.test <- function(df, factor, covar, trim = TRUE) {
+  check.profile(df)
+  check.factor(factor, nrow(df), reserved = c("ID", "p.value", "Adj.p.value"))
+  if (!is.character(covar) || length(covar) < 1) {
+    stop("covar must be a non-empty character vector of covariate names", call. = FALSE)
+  }
   ##Prepare a blank data.frame for results
   result <-
     data.frame(
       "ID" = colnames(df),
-      "p.value" = NA,
-      "Adj.p.value" = NA,
+      "p.value" = NA_real_,
+      "Adj.p.value" = NA_real_,
       stringsAsFactors = FALSE
     )
-  for (i in levels(factor)) {
-    result[i] = NA
+  for (lv in levels(factor)) {
+    result[[lv]] <- NA_real_
   }
-  ##Prepare the formula used by ANCOVA
-  fml_w_factor = as.formula(paste0("df[, i] ~ factor + ", paste(covar, collapse = " + ")))
-  fml_wo_factor = as.formula(paste0("df[, i] ~ ", paste(covar, collapse = " + ")))
-  ##Perform ANCOVA
-  for (i in 1:ncol(df)) {
-    if (sum(df[, i], na.rm = T) == 0) {
+  skipped <- 0L
+  ##Perform ANCOVA column by column
+  for (i in seq_len(ncol(df))) {
+    if (sum(df[[i]], na.rm = TRUE) == 0) {
+      skipped <- skipped + 1L
       next()
     }
-    temp <-
-      anova(lm(fml_w_factor), lm(fml_wo_factor))
-    result[i, 2] <- temp$Pr[2]
-    for (j in 4:ncol(result)) {
-      result[i, j] = mean(subset(df[, i], subset = factor == levels(factor)[j - 3]))
-    }
+    ##Build the formulas inside the loop so the response is column i for sure
+    fml_w_factor <- reformulate(c("factor", covar), response = sprintf("df[, %d]", i))
+    fml_wo_factor <- reformulate(covar, response = sprintf("df[, %d]", i))
+    temp <- stats::anova(stats::lm(fml_w_factor), stats::lm(fml_wo_factor))
+    result$p.value[i] <- temp[["Pr(>F)"]][2]
+    m <- group.means(df[[i]], factor)
+    result[i, names(m)] <- m
+  }
+  if (skipped > 0) {
+    warning(skipped, " all-zero feature(s) skipped", call. = FALSE)
   }
   if (trim) {
-    result <- result[complete.cases(result[, 2]), ]
+    keep <- !is.na(result$p.value)
+    if (sum(!keep) > 0) {
+      warning("trim = TRUE: ", sum(!keep), " feature(s) without p-value dropped", call. = FALSE)
+    }
+    result <- result[keep, , drop = FALSE]
   }
-  result$Adj.p.value <- p.adjust(result$p.value, method = "fdr")
-  
+  result$Adj.p.value <- stats::p.adjust(result$p.value, method = "fdr")
+
   return(result)
 }
 
+##anova.test: feature-wise one-way ANOVA on `factor`
+##Usage: anova.test(df, factor, trim = TRUE)
 anova.test <- function(df, factor, trim = TRUE) {
+  check.profile(df)
+  check.factor(factor, nrow(df), reserved = c("ID", "p.value", "Adj.p.value"))
   ##Prepare a blank data.frame for results
   result <-
     data.frame(
       "ID" = colnames(df),
-      "p.value" = NA,
-      "Adj.p.value" = NA,
+      "p.value" = NA_real_,
+      "Adj.p.value" = NA_real_,
       stringsAsFactors = FALSE
     )
-  for (i in levels(factor)) {
-    result[i] = NA
+  for (lv in levels(factor)) {
+    result[[lv]] <- NA_real_
   }
-  ##Perform ANOVA
-  for (i in 1:ncol(df)) {
-    if (sum(df[, i], na.rm = T) == 0) {
+  skipped <- 0L
+  ##Perform ANOVA column by column
+  for (i in seq_len(ncol(df))) {
+    if (sum(df[[i]], na.rm = TRUE) == 0) {
+      skipped <- skipped + 1L
       next()
     }
-    temp <- anova(lm(df[, i] ~ factor))
-    result[i, 2] <- temp$Pr[1]
-    for (j in 4:ncol(result)) {
-      result[i, j] = mean(subset(df[, i], subset = factor == levels(factor)[j - 3]))
-    }
+    temp <- stats::anova(stats::lm(df[[i]] ~ factor))
+    result$p.value[i] <- temp[["Pr(>F)"]][1]
+    m <- group.means(df[[i]], factor)
+    result[i, names(m)] <- m
+  }
+  if (skipped > 0) {
+    warning(skipped, " all-zero feature(s) skipped", call. = FALSE)
   }
   if (trim) {
-    result <- result[complete.cases(result[, 2]), ]
+    keep <- !is.na(result$p.value)
+    if (sum(!keep) > 0) {
+      warning("trim = TRUE: ", sum(!keep), " feature(s) without p-value dropped", call. = FALSE)
+    }
+    result <- result[keep, , drop = FALSE]
   }
-  result$Adj.p.value <- p.adjust(result$p.value, method = "fdr")
-  
+  result$Adj.p.value <- stats::p.adjust(result$p.value, method = "fdr")
+
   return(result)
 }
 
+##b.diver: within-group pairwise beta diversity with a significance test
+##Usage: b.diver(df, factor, method = "bray", ...)
+##Returns list(test, plot).
+####ATTENTION: the pairwise distances of one group share samples, so the
+##  wilcox/kruskal p-values are anti-conservative (pseudoreplication). The
+##  default is kept for continuity; a betadisper-based upgrade is planned.
 b.diver <-
   function(df,
            factor,
@@ -72,151 +258,191 @@ b.diver <-
            lab.x = NULL,
            lab.legend = NULL)
   {
-    library(vegan)
-    library(ggplot2)
-    library(ggpubr)
-    library(foreach)
+    need.packages(c("vegan", "ggplot2", "ggpubr"))
+    check.profile(df)
+    check.factor(factor, nrow(df))
     ##Split the input data.frame by the factor
-    dist_list <-
-      foreach(i = levels(factor), .combine = "rbind") %do% {
-        df_sub <- subset(df, subset = factor == i)
-        dist_sub <-
-          as.data.frame(as.numeric(vegdist(df_sub, method = method)))
-        dist_sub["group"] = i
-        dist_sub
+    dist_list <- do.call(rbind, lapply(levels(factor), function(lv) {
+      df_sub <- row.subset(df, !is.na(factor) & factor == lv)
+      if (nrow(df_sub) < 2) {
+        warning("group '", lv, "' has fewer than 2 samples; no within-group distances",
+                call. = FALSE)
+        return(NULL)
       }
-    colnames(dist_list) <- c("dist", "group")
-    
+      data.frame(
+        dist = as.numeric(vegan::vegdist(df_sub, method = method)),
+        group = base::factor(lv, levels = levels(factor)),
+        stringsAsFactors = FALSE
+      )
+    }))
+    if (is.null(dist_list) || nrow(dist_list) == 0) {
+      stop("no group has enough samples to compute within-group distances", call. = FALSE)
+    }
+
     result <- list()
-    
+
     if (length(levels(factor)) == 2) {
       ##While there are two groups in the factor
       result["test"] <-
-        list(wilcox.test(dist ~ group, data = dist_list))
+        list(stats::wilcox.test(dist ~ group, data = dist_list))
       test <-
         data.frame(
           group1 = levels(factor)[1],
           group2 = levels(factor)[2],
           p = result$test$p.value,
           y.position = max(dist_list$dist) * 1.02,
-          p.signif = NA
+          p.signif = NA_character_,
+          stringsAsFactors = FALSE
         )
-      if (test$p >= 0.05) {
-        test$p.signif = "ns"
-      } else if (test$p >= 0.01) {
-        test$p.signif = "*"
-      } else if (test$p >= 0.001) {
-        test$p.signif = "**"
-      } else {
-        test$p.signif = "***"
-      }
-      
+      test$p.signif <- p.signif(test$p)
+
       result["plot"] <- list(
-        ggplot(dist_list, aes(x = group, y = dist)) +
-          scale_fill_brewer(palette = pal) +
-          geom_boxplot(aes(fill = group)) +
-          labs(x = lab.x, y = "Beta Diversity", fill = lab.legend) +
-          stat_pvalue_manual(test, label = "p.signif", hide.ns = T)
+        ggplot2::ggplot(dist_list, ggplot2::aes(x = group, y = dist)) +
+          ggplot2::scale_fill_brewer(palette = pal) +
+          ggplot2::geom_boxplot(ggplot2::aes(fill = group)) +
+          ggplot2::labs(x = lab.x, y = "Beta Diversity", fill = lab.legend) +
+          ggpubr::stat_pvalue_manual(test, label = "p.signif", hide.ns = TRUE)
       )
     } else {
       ##While there are three or more groups in the factor
       result["test"] <-
-        list(kruskal.test(dist ~ group, data = dist_list))
-      
+        list(stats::kruskal.test(dist ~ group, data = dist_list))
+
       result["plot"] <- list(
-        ggplot(dist_list, aes(x = group, y = dist)) +
-          scale_fill_brewer(palette = pal) +
-          geom_boxplot(aes(fill = group)) +
-          labs(x = lab.x, y = "Beta Diversity", fill = lab.legend)
+        ggplot2::ggplot(dist_list, ggplot2::aes(x = group, y = dist)) +
+          ggplot2::scale_fill_brewer(palette = pal) +
+          ggplot2::geom_boxplot(ggplot2::aes(fill = group)) +
+          ggplot2::labs(x = lab.x, y = "Beta Diversity", fill = lab.legend)
       )
     }
-    
+
     return(result)
   }
 
-build.network <- function(cor_matrix, p_matrix) {
-  require("igraph")
-  require("reshape2")
-  
-  temp <- cor_matrix
-  temp[lower.tri(temp, diag = T)] = NA
-  cor <- melt(temp)
-  name <- rep(colnames(cor_matrix), ncol(cor_matrix))
-  temp <- p_matrix
-  temp[lower.tri(temp, diag = T)] = NA
-  p <- melt(temp)
-  name <- rep(colnames(p_matrix), ncol(p_matrix))
-  cor_p_table <- cbind(name, cor, p)
-  cor_p_table <- cor_p_table[, -2]
-  colnames(cor_p_table) <- c("ID1", "cor", "ID2", "p")
-  cor_p_table <- cor_p_table[, c("ID1", "ID2", "cor", "p")]
-  cor_p_table$p <- p.adjust(cor_p_table$p, method = "BH")
-  cor_p_table <- subset(cor_p_table, subset = cor_p_table$p < 0.05)
-  cor_p_table <-
-    subset(cor_p_table, subset = abs(cor_p_table$cor) < 0.9999)
-  cor_p_table <-
-    subset(cor_p_table, subset = abs(cor_p_table$cor) > 0.6)
+##build.network: co-occurrence network from aligned correlation and p matrices
+##Usage: build.network(cor_matrix, p_matrix, p.cutoff = 0.05, cor.cutoff = 0.6,
+##                     cor.perfect = 0.9999, p.adjust.method = "BH")
+##The two matrices must share the same square shape and dimnames; the upper
+##  triangle is turned into an explicit edge table (ID1 / ID2 / cor / p).
+build.network <- function(cor_matrix,
+                          p_matrix,
+                          p.cutoff = 0.05,
+                          cor.cutoff = 0.6,
+                          cor.perfect = 0.9999,
+                          p.adjust.method = "BH") {
+  need.packages("igraph")
+  cor_matrix <- as.matrix(cor_matrix)
+  p_matrix <- as.matrix(p_matrix)
+  if (!is.numeric(cor_matrix) || !is.numeric(p_matrix)) {
+    stop("cor_matrix and p_matrix must be numeric", call. = FALSE)
+  }
+  if (nrow(cor_matrix) != ncol(cor_matrix)) {
+    stop("cor_matrix must be square", call. = FALSE)
+  }
+  if (!identical(dim(cor_matrix), dim(p_matrix))) {
+    stop("cor_matrix and p_matrix must have identical dimensions", call. = FALSE)
+  }
+  if (is.null(rownames(cor_matrix)) || is.null(colnames(cor_matrix))) {
+    stop("cor_matrix must have row and column names (variable IDs)", call. = FALSE)
+  }
+  if (!identical(rownames(cor_matrix), colnames(cor_matrix))) {
+    stop("cor_matrix row and column names must be identical", call. = FALSE)
+  }
+  if (!identical(dimnames(cor_matrix), dimnames(p_matrix))) {
+    stop("cor_matrix and p_matrix must carry identical dimnames", call. = FALSE)
+  }
+  ##Build the edge table from the upper triangle, by name and never by position
+  idx <- which(upper.tri(cor_matrix), arr.ind = TRUE)
+  cor_p_table <- data.frame(
+    ID1 = rownames(cor_matrix)[idx[, 1]],
+    ID2 = colnames(cor_matrix)[idx[, 2]],
+    cor = cor_matrix[idx],
+    p = p_matrix[idx],
+    stringsAsFactors = FALSE
+  )
+  cor_p_table$p <- stats::p.adjust(cor_p_table$p, method = p.adjust.method)
+  cor_p_table <- subset(cor_p_table, subset = cor_p_table$p < p.cutoff)
+  cor_p_table <- subset(cor_p_table, subset = abs(cor_p_table$cor) < cor.perfect)
+  cor_p_table <- subset(cor_p_table, subset = abs(cor_p_table$cor) > cor.cutoff)
+  if (nrow(cor_p_table) == 0) {
+    stop("no pair passes the filters (adjusted p < ", p.cutoff, ", |cor| > ", cor.cutoff,
+         ", |cor| < ", cor.perfect, "); relax the cutoffs", call. = FALSE)
+  }
   network_graph <-
-    graph_from_edgelist(as.matrix(cor_p_table[, 1:2]), directed = F)
-  E(network_graph)$weight = abs(cor_p_table$cor)
-  network_graph <- simplify(network_graph)
-  
+    igraph::graph_from_edgelist(as.matrix(cor_p_table[, c("ID1", "ID2")]), directed = FALSE)
+  network_graph <- igraph::set_edge_attr(network_graph, "weight",
+                                         value = abs(cor_p_table$cor))
+  network_graph <- igraph::simplify(network_graph)
+
   fine = 100
-  palette = colorRampPalette(c("#56B4E9", "#E69F00"))
-  
-  eig <- eigen_centrality(network_graph)$vector
+  palette = grDevices::colorRampPalette(c("#56B4E9", "#E69F00"))
+
+  eig <- igraph::eigen_centrality(network_graph)$vector
   eigColor <- palette(fine)[as.numeric(cut(eig, breaks = fine))]
-  bet <- betweenness(network_graph)
+  bet <- igraph::betweenness(network_graph)
   betColor <- palette(fine)[as.numeric(cut(bet, breaks = fine))]
-  
+
   result <- list()
   result["networkGraph"] <- list(network_graph)
   result["eig"] <- list(eig)
   result["eigColor"] <- list(eigColor)
   result["bet"] <- list(bet)
   result["betColor"] <- list(betColor)
-  
+
   return(result)
 }
 
+##dataset.subset: keep the samples where factor %in% subset, in every table
+##Usage: dataset.subset(dataset, factor, subset)
+##`dataset` is a named (possibly nested) list of profile/factor tables.
 dataset.subset <- function (dataset, factor, subset) {
-  library(foreach)
-  
+  if (!is.list(dataset) || is.null(names(dataset)) || any(names(dataset) == "")) {
+    stop("dataset must be a named (possibly nested) list of tables", call. = FALSE)
+  }
+  check.factor(factor)
+  keep <- factor %in% subset
+
   result <- list()
-  
+
   for (i in names(dataset)) {
-    if (is.list(dataset[[i]])) {
-      result[[i]] <- foreach (j = dataset[[i]]) %do% {
-        subset(j, subset = factor %in% subset)
-      }
+    if (is.list(dataset[[i]]) && !is.data.frame(dataset[[i]])) {
+      result[[i]] <- lapply(dataset[[i]], row.subset, keep = keep)
       names(result[[i]]) = names(dataset[[i]])
     } else {
-      result[i] <- list(subset(dataset[i], subset = factor %in% subset))
+      result[[i]] <- row.subset(dataset[[i]], keep = keep)
     }
   }
-  
+
   return(result)
 }
 
+##dataset.trim: drop the samples whose factor is NA, in every table
+##Usage: dataset.trim(dataset, factor)
 dataset.trim <- function (dataset, factor) {
-  library(foreach)
-  
+  if (!is.list(dataset) || is.null(names(dataset)) || any(names(dataset) == "")) {
+    stop("dataset must be a named (possibly nested) list of tables", call. = FALSE)
+  }
+  check.factor(factor)
+  keep <- !is.na(factor)
+
   result <- list()
-  
+
   for (i in names(dataset)) {
-    if (is.list(dataset[[i]])) {
-      result[[i]] <- foreach (j = dataset[[i]]) %do% {
-        subset(j, subset = !is.na(factor))
-      }
+    if (is.list(dataset[[i]]) && !is.data.frame(dataset[[i]])) {
+      result[[i]] <- lapply(dataset[[i]], row.subset, keep = keep)
       names(result[[i]]) = names(dataset[[i]])
     } else {
-      result[i] <- list(subset(dataset[i], subset = !is.na(factor)))
+      result[[i]] <- row.subset(dataset[[i]], keep = keep)
     }
   }
-  
+
   return(result)
 }
 
+##metric.individual: two-group test of one metric within each level of `grouping`
+##Usage: metric.individual(df, grouping, value, factor, method = "wilcox",
+##                        paired = FALSE, ...)
+##Returns list(test, plot); `value` names the metric column of df.
 metric.individual <-
   function(df,
            grouping,
@@ -227,38 +453,46 @@ metric.individual <-
            pal = "Dark2",
            lab.x = NULL,
            lab.legend = NULL) {
-    library(vegan)
-    library(ggplot2)
-    library(ggpubr)
-    library(foreach)
-    
+    need.packages(c("ggplot2", "ggpubr"))
+    check.profile(df)
+    check.factor(factor, nrow(df))
+    method <- match.arg(method, c("t", "wilcox"))
+    if (!is.character(value) || !value %in% colnames(df)) {
+      stop("value must name a column of df", call. = FALSE)
+    }
+    if (length(grouping) != nrow(df)) {
+      stop("grouping must have length nrow(df)", call. = FALSE)
+    }
+    if (nlevels(factor) != 2) {
+      stop("factor must have exactly 2 levels for metric.individual, got ", nlevels(factor),
+           call. = FALSE)
+    }
+
     result <- list()
+    groups <- levels(base::factor(grouping))
     ##Perform statistical tests
     if (method == "t") {
-      groups <- levels(factor(grouping))
-      result$test <- foreach(i = groups) %do% {
-        if (var.test(df[, which(colnames(df) == value)] ~ factor,
-                     subset = grouping == i)$p.value > 0.05) {
-          t.test(
-            df[, which(colnames(df) == value)] ~ factor,
+      result$test <- lapply(groups, function(i) {
+        if (stats::var.test(df[[value]] ~ factor, subset = grouping == i)$p.value > 0.05) {
+          stats::t.test(
+            df[[value]] ~ factor,
             subset = grouping == i,
             paired = paired,
-            var.equal = T
+            var.equal = TRUE
           )
         } else {
-          t.test(df[, which(colnames(df) == value)] ~ factor,
-                 subset = grouping == i,
-                 paired = paired)
+          stats::t.test(df[[value]] ~ factor,
+                        subset = grouping == i,
+                        paired = paired)
         }
-      }
+      })
       names(result$test) <- groups
     } else if (method == "wilcox") {
-      groups <- levels(factor(grouping))
-      result$test <- foreach(i = groups) %do% {
-        wilcox.test(df[, which(colnames(df) == value)] ~ factor,
-                    subset = grouping == i,
-                    paired = paired)
-      }
+      result$test <- lapply(groups, function(i) {
+        stats::wilcox.test(df[[value]] ~ factor,
+                           subset = grouping == i,
+                           paired = paired)
+      })
       names(result$test) <- groups
     }
     ##Prepare data for labels of significance
@@ -267,39 +501,44 @@ metric.individual <-
         grouping = groups,
         group1 = levels(factor)[1],
         group2 = levels(factor)[2],
-        p = NA,
-        y.position = max(df[, which(colnames(df) == value)]) * 1.02,
-        p.signif = NA
+        p = NA_real_,
+        y.position = max(df[[value]]) * 1.02,
+        p.signif = NA_character_,
+        stringsAsFactors = FALSE
       )
-    for (i in 1:length(groups)) {
+    for (i in seq_along(groups)) {
       test$p[i] = result$test[[i]]$p.value
-      if (test$p[i] >= 0.05) {
-        test$p.signif[i] = "ns"
-      } else if (test$p[i] >= 0.01) {
-        test$p.signif[i] = "*"
-      } else if (test$p[i] >= 0.001) {
-        test$p.signif[i] = "**"
-      } else {
-        test$p.signif[i] = "***"
-      }
     }
+    test$p.signif <- p.signif(test$p)
     ##Plotting
+    plot_df <- data.frame(
+      grouping = grouping,
+      metric = df[[value]],
+      factor = factor,
+      stringsAsFactors = FALSE
+    )
     result["plot"] <- list(
-      ggplot(df, aes(x = grouping, y = df[, which(colnames(df) == value)])) +
-      scale_fill_brewer(palette = pal) +
-      geom_boxplot(aes(fill = factor)) +
-      labs(y = value, x = lab.x, fill = lab.legend) +
-      stat_pvalue_manual(
+      ggplot2::ggplot(plot_df, ggplot2::aes(x = grouping, y = metric)) +
+      ggplot2::scale_fill_brewer(palette = pal) +
+      ggplot2::geom_boxplot(ggplot2::aes(fill = factor)) +
+      ggplot2::labs(y = value, x = lab.x, fill = lab.legend) +
+      ggpubr::stat_pvalue_manual(
         test,
         label = "p.signif",
         x = "grouping",
-        hide.ns = T
+        hide.ns = TRUE
       )
     )
-    
+
     return(result)
   }
 
+##metric.overall: overall test of one metric between two (or more) groups
+##Usage: metric.overall(df, value, factor, method = "wilcox", paired = FALSE,
+##                     ..., block = NULL)
+##method = "kruskal" with paired = TRUE runs a Friedman test and then needs
+##  `block` (subject IDs, one per row); without `block` it stops with advice.
+##Returns list(test, plot).
 metric.overall <-
   function (df,
             value,
@@ -308,149 +547,225 @@ metric.overall <-
             paired = FALSE,
             pal = "Dark2",
             lab.x = NULL,
-            lab.legend = NULL) {
-    library(vegan)
-    library(ggplot2)
-    library(ggpubr)
-    
+            lab.legend = NULL,
+            block = NULL) {
+    need.packages(c("ggplot2", "ggpubr"))
+    check.profile(df)
+    check.factor(factor, nrow(df))
+    method <- match.arg(method, c("t", "wilcox", "kruskal"))
+    if (!is.character(value) || !value %in% colnames(df)) {
+      stop("value must name a column of df", call. = FALSE)
+    }
+    if (method != "kruskal" && nlevels(factor) != 2) {
+      stop("method = '", method, "' needs exactly 2 levels of factor, got ", nlevels(factor),
+           call. = FALSE)
+    }
+
     result <- list()
-    
+
     if (method == "t") {
-      if (var.test(df[, which(colnames(df) == value)] ~ factor)$p.value > 0.05) {
+      if (stats::var.test(df[[value]] ~ factor)$p.value > 0.05) {
         result["test"] <-
-          list(t.test(df[, which(colnames(df) == value)] ~ factor,
-                      var.equal = T,
-                      paired = paired))
+          list(stats::t.test(df[[value]] ~ factor,
+                             var.equal = TRUE,
+                             paired = paired))
       } else {
         result["test"] <-
-          list(t.test(df[, which(colnames(df) == value)] ~ factor,
-                      paired = paired))
+          list(stats::t.test(df[[value]] ~ factor,
+                             paired = paired))
       }
     } else if (method == "wilcox") {
       result["test"] <-
-        list(wilcox.test(df[, which(colnames(df) == value)] ~ factor,
-                         paired = paired))
+        list(stats::wilcox.test(df[[value]] ~ factor,
+                                paired = paired))
     } else if (method == "kruskal") {
-      result["test"] <-
-        list(kruskal.test(df[, which(colnames(df) == value)] ~ factor,
-                          paired = paired))
+      if (paired) {
+        if (is.null(block)) {
+          stop("method = 'kruskal' with paired = TRUE needs `block` (subject IDs) for a ",
+               "Friedman test; for paired two-group data use method = 'wilcox'", call. = FALSE)
+        }
+        check.factor(block, nrow(df), arg = "block")
+        result["test"] <-
+          list(stats::friedman.test(df[[value]] ~ factor | block))
+      } else {
+        result["test"] <-
+          list(stats::kruskal.test(df[[value]] ~ factor))
+      }
     }
-    test <-
-      data.frame(
-        group1 = levels(factor)[1],
-        group2 = levels(factor)[2],
-        p = result$test$p.value,
-        y.position = max(df[, which(colnames(df) == value)]) * 1.02,
-        p.signif = NA
-      )
-    if (test$p >= 0.05) {
-      test$p.signif = "ns"
-    } else if (test$p >= 0.01) {
-      test$p.signif = "*"
-    } else if (test$p >= 0.001) {
-      test$p.signif = "**"
-    } else {
-      test$p.signif = "***"
-    }
-    
-    result["plot"] <- list(
-      ggplot(df,
-             aes(x = factor,
-                 y = df[, which(colnames(df) == value)])) +
-      scale_fill_brewer(palette = pal) +
-      geom_boxplot(aes(fill = factor)) +
-      labs(y = value, x = lab.x, fill = lab.legend) +
-      stat_pvalue_manual(test, label = "p.signif", hide.ns = T)
+    ##Plotting
+    plot_df <- data.frame(
+      group = factor,
+      metric = df[[value]],
+      stringsAsFactors = FALSE
     )
-    
+    plot <- ggplot2::ggplot(plot_df,
+                            ggplot2::aes(x = group, y = metric)) +
+      ggplot2::scale_fill_brewer(palette = pal) +
+      ggplot2::geom_boxplot(ggplot2::aes(fill = group)) +
+      ggplot2::labs(y = value, x = lab.x, fill = lab.legend)
+    ##Prepare data for labels of significance (two groups only)
+    if (nlevels(factor) == 2) {
+      test <-
+        data.frame(
+          group1 = levels(factor)[1],
+          group2 = levels(factor)[2],
+          p = result$test$p.value,
+          y.position = max(df[[value]]) * 1.02,
+          p.signif = NA_character_,
+          stringsAsFactors = FALSE
+        )
+      test$p.signif <- p.signif(test$p)
+
+      plot <- plot +
+        ggpubr::stat_pvalue_manual(test, label = "p.signif", hide.ns = TRUE)
+    }
+    result["plot"] <- list(plot)
+
     return(result)
   }
 
-multi.adonis <- function(x, factors, sim.method, p.adjust.m)
+##multi.adonis: pairwise PERMANOVA (adonis2) across the groups of `factors`
+##Usage: multi.adonis(x, factors, sim.method, p.adjust.m, by = "terms",
+##                   strata = NULL)
+##`by = "terms"` reproduces the sequential sums of squares of the retired
+##  vegan::adonis; `by = "margin"` gives marginal tests instead.
+multi.adonis <- function(x, factors, sim.method, p.adjust.m,
+                         by = "terms", strata = NULL)
 {
-  library(vegan)
-  co = as.matrix(combn(unique(factors), 2))
+  need.packages("vegan")
+  if (!(is.matrix(x) || is.data.frame(x))) {
+    stop("x must be a community/profile matrix or data.frame", call. = FALSE)
+  }
+  x <- as.matrix(x)
+  if (length(factors) != nrow(x)) {
+    stop("factors must have length nrow(x)", call. = FALSE)
+  }
+  if (!is.null(by)) {
+    by <- match.arg(by, c("terms", "margin"))
+  }
+  co = as.matrix(combn(unique(as.character(factors)), 2))
   pairs = c()
   F.Model = c()
   R2 = c()
   p.value = c()
-  
-  for (elem in 1:ncol(co)) {
-    ad = adonis(x[factors %in% c(as.character(co[1, elem]), as.character(co[2, elem])), ] ~ factors[factors %in% c(as.character(co[1, elem]), as.character(co[2, elem]))], method = sim.method)
-    pairs = c(pairs, paste(co[1, elem], 'vs', co[2, elem]))
-    F.Model = c(F.Model, ad$aov.tab[1, 4])
-    R2 = c(R2, ad$aov.tab[1, 5])
-    p.value = c(p.value, ad$aov.tab[1, 6])
+
+  for (elem in seq_len(ncol(co))) {
+    g1 <- as.character(co[1, elem])
+    g2 <- as.character(co[2, elem])
+    sel <- as.character(factors) %in% c(g1, g2)
+    d <- data.frame(grp = droplevels(base::factor(factors[sel])))
+    ad <- vegan::adonis2(x[sel, ] ~ grp, data = d, method = sim.method, by = by,
+                         strata = if (is.null(strata)) NULL else strata[sel])
+    pairs = c(pairs, paste(g1, 'vs', g2))
+    F.Model = c(F.Model, ad["grp", "F"])
+    R2 = c(R2, ad["grp", "R2"])
+    p.value = c(p.value, ad["grp", "Pr(>F)"])
   }
-  p.adjusted <- p.adjust(p.value, method = p.adjust.m)
+  p.adjusted <- stats::p.adjust(p.value, method = p.adjust.m)
   pairw.res <- data.frame(pairs, F.Model, R2, p.value, p.adjusted)
   return(pairw.res)
 }
 
+##multi.co.adonis: pairwise PERMANOVA (adonis2) adjusted for `covariant`
+##Usage: multi.co.adonis(x, covariant, factors, sim.method, p.adjust.m,
+##                      by = "terms", strata = NULL)
+##The covariate enters the model first, the factor is read from its term row.
 multi.co.adonis <-
   function(x,
            covariant,
            factors,
            sim.method,
-           p.adjust.m)
+           p.adjust.m,
+           by = "terms",
+           strata = NULL)
   {
-    library(vegan)
-    co = as.matrix(combn(unique(factors), 2))
+    need.packages("vegan")
+    if (!(is.matrix(x) || is.data.frame(x))) {
+      stop("x must be a community/profile matrix or data.frame", call. = FALSE)
+    }
+    x <- as.matrix(x)
+    if (length(factors) != nrow(x) || length(covariant) != nrow(x)) {
+      stop("covariant and factors must have length nrow(x)", call. = FALSE)
+    }
+    if (!is.null(by)) {
+      by <- match.arg(by, c("terms", "margin"))
+    }
+    co = as.matrix(combn(unique(as.character(factors)), 2))
     pairs = c()
     F.Model = c()
     R2 = c()
     p.value = c()
-    
-    for (elem in 1:ncol(co)) {
-      ad = adonis(x[factors %in% c(as.character(co[1, elem]), as.character(co[2, elem])), ] ~ covariant[factors %in% c(as.character(co[1, elem]), as.character(co[2, elem]))] + factors[factors %in% c(as.character(co[1, elem]), as.character(co[2, elem]))], method = sim.method)
-      pairs = c(pairs, paste(co[1, elem], 'vs', co[2, elem]))
-      F.Model = c(F.Model, ad$aov.tab[2, 4])
-      R2 = c(R2, ad$aov.tab[2, 5])
-      p.value = c(p.value, ad$aov.tab[2, 6])
+
+    for (elem in seq_len(ncol(co))) {
+      g1 <- as.character(co[1, elem])
+      g2 <- as.character(co[2, elem])
+      sel <- as.character(factors) %in% c(g1, g2)
+      d <- data.frame(cov = covariant[sel],
+                      grp = droplevels(base::factor(factors[sel])))
+      ad <- vegan::adonis2(x[sel, ] ~ cov + grp, data = d, method = sim.method, by = by,
+                           strata = if (is.null(strata)) NULL else strata[sel])
+      pairs = c(pairs, paste(g1, 'vs', g2))
+      F.Model = c(F.Model, ad["grp", "F"])
+      R2 = c(R2, ad["grp", "R2"])
+      p.value = c(p.value, ad["grp", "Pr(>F)"])
     }
-    p.adjusted <- p.adjust(p.value, method = p.adjust.m)
+    p.adjusted <- stats::p.adjust(p.value, method = p.adjust.m)
     pairw.res <- data.frame(pairs, F.Model, R2, p.value, p.adjusted)
     return(pairw.res)
   }
 
+##multi.way.test: multi-group feature-wise test (Kruskal-Wallis)
+##Usage: multi.way.test(df, factor, method = "kw", trim = TRUE)
 multi.way.test <- function(df,
                            factor,
                            method = "kw",
                            trim = TRUE) {
+  check.profile(df)
+  check.factor(factor, nrow(df), reserved = c("ID", "p.value", "Adj.p.value"))
+  method <- match.arg(method, "kw")
   ##Prepare a blank data.frame for results
   result <-
     data.frame(
       "ID" = colnames(df),
-      "p.value" = NA,
-      "Adj.p.value" = NA,
+      "p.value" = NA_real_,
+      "Adj.p.value" = NA_real_,
       stringsAsFactors = FALSE
     )
-  for (i in levels(factor)) {
-    result[i] = NA
+  for (lv in levels(factor)) {
+    result[[lv]] <- NA_real_
   }
+  skipped <- 0L
   ##Perform the tests
-  if (method == "kw") {
-    for (i in 1:ncol(df)) {
-      if (sum(df[, i]) == 0) {
-        next()
-      }
-      temp <-
-        kruskal.test(df[, i] ~ factor)
-      result[i, 2] <- temp$p.value
-      for (j in 4:ncol(result)) {
-        result[i, j] = mean(subset(df[, i], subset = factor == levels(factor)[j - 3]))
-      }
+  for (i in seq_len(ncol(df))) {
+    if (sum(df[[i]], na.rm = TRUE) == 0) {
+      skipped <- skipped + 1L
+      next()
     }
+    temp <-
+      stats::kruskal.test(df[[i]] ~ factor)
+    result$p.value[i] <- temp$p.value
+    m <- group.means(df[[i]], factor)
+    result[i, names(m)] <- m
   }
-  
+  if (skipped > 0) {
+    warning(skipped, " all-zero feature(s) skipped", call. = FALSE)
+  }
+
   if (trim) {
-    result <- result[complete.cases(result[, 2]),]
+    keep <- !is.na(result$p.value)
+    if (sum(!keep) > 0) {
+      warning("trim = TRUE: ", sum(!keep), " feature(s) without p-value dropped", call. = FALSE)
+    }
+    result <- result[keep, , drop = FALSE]
   }
-  result$Adj.p.value <- p.adjust(result$p.value, method = "fdr")
-  
+  result$Adj.p.value <- stats::p.adjust(result$p.value, method = "fdr")
+
   return(result)
 }
 
+##nmds.plot: NMDS ordination with confidence ellipses
+##Usage: nmds.plot(df, color, shape, method = "bray", ...)
+##Returns a ggplot object; `method` is the distance passed to metaMDS.
 nmds.plot <-
   function(df,
            color,
@@ -463,50 +778,67 @@ nmds.plot <-
            lab.shape = NULL,
            lab.color = NULL)
   {
-    library(vegan)
-    library(ggplot2)
-    
-    temp <- metaMDS(df)
+    need.packages(c("vegan", "ggplot2"))
+    check.profile(df)
+    if (length(color) != nrow(df)) {
+      stop("color must have length nrow(df)", call. = FALSE)
+    }
+    if (length(shape) != nrow(df)) {
+      stop("shape must have length nrow(df)", call. = FALSE)
+    }
+
+    temp <- vegan::metaMDS(df, distance = method)
     mds <- as.data.frame(temp$points)
-    result <- ggplot(mds,
-                     aes(
-                       x = mds[, 1],
-                       y = mds[, 2],
+    mds$color <- color
+    mds$shape <- shape
+    result <- ggplot2::ggplot(mds,
+                     ggplot2::aes(
+                       x = MDS1,
+                       y = MDS2,
                        color = color,
                        shape = shape
                      )) +
-      scale_shape_manual(values = shape_palette) +
-      scale_color_brewer(palette = pal) +
-      geom_point(size = 2, alpha = alpha) +
-      stat_ellipse(level = conf) +
-      labs(
-        x = colnames(mds)[1],
-        y = colnames(mds)[2],
+      ggplot2::scale_shape_manual(values = shape_palette) +
+      ggplot2::scale_color_brewer(palette = pal) +
+      ggplot2::geom_point(size = 2, alpha = alpha) +
+      ggplot2::stat_ellipse(level = conf) +
+      ggplot2::labs(
+        x = "MDS1",
+        y = "MDS2",
         color = lab.color,
         shape = lab.shape,
-        title = paste("Stress =", round(temp$stress, 4)),
-        
+        title = paste("Stress =", round(temp$stress, 4))
       )
     return(result)
   }
 
-pathway.cov <- function(ko_list) {
-  library(foreach)
-  library(doParallel)
-  
-  cl <- makeCluster(detectCores(), methods = F, useXDR = F)
-  registerDoParallel(cl, cores = length(cl))
+##pathway.cov: fraction of each pathway's KO covered by ko_list
+##Usage: pathway.cov(ko_list, pathway_list, ncore = ...)
+##`pathway_list` is the pathway table of pathway.list.xlsx (map / ko_count / ko
+##  / anno); the result follows its row order.
+pathway.cov <- function(ko_list, pathway_list, ncore = default.ncore()) {
+  if (!is.character(ko_list)) {
+    stop("ko_list must be a character vector of KO identifiers", call. = FALSE)
+  }
+  if (!is.data.frame(pathway_list) || !all(c("ko_count", "ko") %in% colnames(pathway_list))) {
+    stop("pathway_list must be a data.frame with columns map / ko_count / ko (see pathway.list.xlsx)",
+         call. = FALSE)
+  }
+  cl <- make.cluster(ncore)
+  on.exit(stop.cluster(cl), add = TRUE)
+  `%dopar%` <- foreach::`%dopar%`
   result <-
-    foreach(pathway = t(pathway_list), .combine = "c") %dopar% {
-      ko <- unlist(strsplit(pathway[3], split = ","))
-      sig_ko <- subset(ko, subset = ko %in% ko_list)
-      cov <- length(sig_ko) / as.numeric(pathway[2])
+    foreach::foreach(k = seq_len(nrow(pathway_list)), .combine = "c") %dopar% {
+      ko <- strsplit(pathway_list$ko[k], split = ",", fixed = TRUE)[[1]]
+      length(intersect(ko, ko_list)) / pathway_list$ko_count[k]
     }
-  stopCluster(cl)
-  
+
   return(result)
 }
 
+##pcoa.plot: PCoA ordination with confidence ellipses
+##Usage: pcoa.plot(df, color, shape, method = "bray", ...)
+##Returns a ggplot object.
 pcoa.plot <-
   function(df,
            color,
@@ -519,183 +851,269 @@ pcoa.plot <-
            lab.shape = NULL,
            lab.color = NULL)
   {
-    library(vegan)
-    library(ggplot2)
-    
-    dm <- vegdist(df, method = method)
-    pco_list <- cmdscale(dm, k = 2, eig = T)
-    pco <- as.data.frame(pco_list$points)
+    need.packages(c("vegan", "ggplot2"))
+    check.profile(df)
+    if (length(color) != nrow(df)) {
+      stop("color must have length nrow(df)", call. = FALSE)
+    }
+    if (length(shape) != nrow(df)) {
+      stop("shape must have length nrow(df)", call. = FALSE)
+    }
+
+    dm <- vegan::vegdist(df, method = method)
+    pco_list <- stats::cmdscale(dm, k = 2, eig = TRUE)
     eig <- signif(pco_list$eig / sum(pco_list$eig) * 100, 2)
-    colnames(pco) = paste("PCo", 1:2, ": ", eig[1:2], "%", sep = "")
-    
+    pco_label <- paste("PCo", 1:2, ": ", eig[1:2], "%", sep = "")
+    pco <- data.frame(
+      Dim1 = pco_list$points[, 1],
+      Dim2 = pco_list$points[, 2],
+      color = color,
+      shape = shape
+    )
+
     result <-
-      ggplot(pco, aes(
-        x = pco[, 1],
-        y = pco[, 2],
+      ggplot2::ggplot(pco, ggplot2::aes(
+        x = Dim1,
+        y = Dim2,
         color = color,
         shape = shape
       )) +
-      scale_shape_manual(values = shape_palette) +
-      scale_color_brewer(palette = pal) +
-      geom_point(size = 2, alpha = alpha) +
-      stat_ellipse(level = conf) +
-      labs(
-        x = colnames(pco)[1],
-        y = colnames(pco)[2],
+      ggplot2::scale_shape_manual(values = shape_palette) +
+      ggplot2::scale_color_brewer(palette = pal) +
+      ggplot2::geom_point(size = 2, alpha = alpha) +
+      ggplot2::stat_ellipse(level = conf) +
+      ggplot2::labs(
+        x = pco_label[1],
+        y = pco_label[2],
         color = lab.color,
         shape = lab.shape
       )
-    
+
     return(result)
   }
 
+##two.way.test: two-group feature-wise test with FDR and log2 fold change
+##Usage: two.way.test(df, factor, method = "wilcox", alt = "two.sided",
+##                   paired = FALSE, trim = TRUE, ncore = ...)
+##method: "wilcox", "t" or "perm" (permutation, needs the perm package).
+####ATTENTION: the permutation test (method = "perm") ignores variables with a
+##  prevalence of zeros above 0.9 in either group; such skips are counted in a
+##  warning. `alt` is honoured by all three methods.
 two.way.test <- function(df,
                          factor,
                          method = "wilcox",
                          alt = "two.sided",
-                         paired = TRUE,
-                         trim = TRUE) {
-  
+                         paired = FALSE,
+                         trim = TRUE,
+                         ncore = default.ncore()) {
+  check.profile(df)
+  check.factor(factor, nrow(df))
+  method <- match.arg(method, c("perm", "t", "wilcox"))
+  alt <- match.arg(alt, c("two.sided", "less", "greater"))
+  if (nlevels(factor) != 2) {
+    stop("factor must have exactly 2 levels for two.way.test, got ", nlevels(factor),
+         call. = FALSE)
+  }
+
   ##Prepare a blank data.frame for results
+  fc.name <- paste0("Fold.change.", paste(levels(factor), collapse = "/"))
   result <-
     data.frame(
       "ID" = colnames(df),
-      "p.value" = NA,
-      "Adj.p.value" = NA,
-      "Fold.change" = NA,
+      "p.value" = NA_real_,
+      "Adj.p.value" = NA_real_,
       stringsAsFactors = FALSE
     )
-  temp = paste(levels(factor), collapse = "/")
-  colnames(result)[4] = paste0("Fold.change.", temp)
+  result[[fc.name]] <- NA_real_
+  skipped <- 0L
   ##Perform the tests
-  ####ATTENTION: Permutation test (method = "perm") will ignore variables which has a prevalence less than 0.1 in either group.
   if (method == "perm") {
-    library(foreach)
-    library(doParallel)
-    
-    cl <- makeCluster(detectCores(), methods = F, useXDR = F)
-    registerDoParallel(cl)
-    test <- foreach (
-      i = 1:ncol(df),
-      .packages = c("foreach", "perm"),
+    need.packages(c("perm", "foreach", "doParallel"))
+    cl <- make.cluster(ncore)
+    on.exit(stop.cluster(cl), add = TRUE)
+    `%dopar%` <- foreach::`%dopar%`
+    test <- foreach::foreach (
+      i = seq_len(ncol(df)),
+      .packages = "perm",
       .errorhandling = "pass",
-      .inorder = F
+      .inorder = TRUE
     ) %dopar% {
-      temp <- foreach(j = levels(factor)) %do% {
-        as.data.frame(proportions(table(subset(
-          df[, i], factor == j
-        ))))
-      }
-      foreach(k = temp) %do% {
-        if (length(which(k$Var1 == 0)) != 0) {
-          if (k[which(k$Var1 == 0),]$Freq > 0.9) {
-            stop()
-          }
-        }
-      }
-      permTS(df[, i] ~ factor, alternative = alt)
-    }
-    stopCluster(cl)
-    for (i in 1:length(test)) {
-      if (is.null(test[[i]]$p.value)) {
-        result[i, 2] <- NA
+      values <- df[[i]]
+      rare <- any(vapply(levels(factor), function(lv) {
+        gv <- values[factor == lv]
+        length(gv) > 0 && mean(gv == 0) > 0.9
+      }, logical(1)))
+      if (rare) {
+        list(p.value = NA_real_, rare = TRUE)
       } else {
-        result[i, 2] <- test[[i]]$p.value
+        list(p.value = perm::permTS(values ~ factor, alternative = alt)$p.value,
+             rare = FALSE)
       }
-      result[i, 4] <-
-        log2(mean(subset(df[, i], factor == levels(factor)[1])) / mean(subset(df[, i], factor == levels(factor)[2])))
+    }
+    err <- vapply(test, inherits, logical(1), "try-error")
+    if (any(err)) {
+      warning(sum(err), " feature(s) failed in the permutation test and were set to NA: ",
+              paste(utils::head(colnames(df)[err], 5), collapse = ", "), call. = FALSE)
+    }
+    rare <- !err & vapply(test, function(x) isTRUE(x$rare), logical(1))
+    if (any(rare)) {
+      warning(sum(rare), " rare feature(s) skipped by the prevalence filter of method = 'perm'",
+              call. = FALSE)
+    }
+    for (i in seq_len(ncol(df))) {
+      if (err[i] || rare[i]) {
+        result$p.value[i] <- NA_real_
+      } else {
+        result$p.value[i] <- test[[i]]$p.value
+      }
     }
   } else if (method == "t") {
-    for (i in 1:ncol(df)) {
-      if (sum(df[, i]) == 0) {
+    for (i in seq_len(ncol(df))) {
+      if (sum(df[[i]], na.rm = TRUE) == 0) {
+        skipped <- skipped + 1L
         next()
       }
-      if (var.test(df[, i] ~ factor)$p.value > 0.05) {
-        temp <- t.test(df[, i] ~ factor,
-                       var.equal = T, paired = paired)
-        result[i, 2] <- temp$p.value
-        result[i, 4] <-
-          log2(mean(subset(df[, i], factor == levels(factor)[1])) / mean(subset(df[, i], factor == levels(factor)[2])))
+      if (stats::var.test(df[[i]] ~ factor)$p.value > 0.05) {
+        temp <- stats::t.test(df[[i]] ~ factor,
+                              var.equal = TRUE, paired = paired, alternative = alt)
+        result$p.value[i] <- temp$p.value
       } else {
-        temp <- t.test(df[, i] ~ factor)
-        result[i, 2] <- temp$p.value
-        result[i, 4] <-
-          log2(mean(subset(df[, i], factor == levels(factor)[1])) / mean(subset(df[, i], factor == levels(factor)[2])))
+        temp <- stats::t.test(df[[i]] ~ factor,
+                              paired = paired, alternative = alt)
+        result$p.value[i] <- temp$p.value
       }
     }
   } else if (method == "wilcox") {
-    for (i in 1:ncol(df)) {
-      if (sum(df[, i]) == 0) {
+    for (i in seq_len(ncol(df))) {
+      if (sum(df[[i]], na.rm = TRUE) == 0) {
+        skipped <- skipped + 1L
         next()
       }
       temp <-
-        wilcox.test(df[, i] ~ factor, var.equal = T, paired = paired)
-      result[i, 2] <- temp$p.value
-      result[i, 4] <-
-        log2(mean(subset(df[, i], factor == levels(factor)[1])) / mean(subset(df[, i], factor == levels(factor)[2])))
+        stats::wilcox.test(df[[i]] ~ factor, paired = paired, alternative = alt)
+      result$p.value[i] <- temp$p.value
     }
   }
-  
+  if (skipped > 0) {
+    warning(skipped, " all-zero feature(s) skipped", call. = FALSE)
+  }
+  ##log2 fold change of the group means, with explicit zero handling
+  result[[fc.name]] <- log2.fold.change(df, factor)
+
   if (trim) {
-    result <- result[complete.cases(result[, 2]), ]
+    keep <- !is.na(result$p.value)
+    if (sum(!keep) > 0) {
+      warning("trim = TRUE: ", sum(!keep), " feature(s) without p-value dropped", call. = FALSE)
+    }
+    result <- result[keep, , drop = FALSE]
   }
-  result$Adj.p.value <- p.adjust(result$p.value, method = "fdr")
-  
+  result$Adj.p.value <- stats::p.adjust(result$p.value, method = "fdr")
+
   return(result)
 }
 
+##unique.find: features present only in one group, with mean and prevalence
+##Usage: unique.find(df, factor, subset)
+##`subset` names the target group; a feature is unique when it is zero in all
+##  other samples. Prevalence is the fraction of target samples with a value
+##  above zero (1 when the target group has no zeros at all).
 unique.find <- function(df, factor, subset) {
-  result <- data.frame("ID" = NA, "Mean" = 0, "Prevalence" = 0)
-  
-  for (i in 1:ncol(df)) {
-    if (sum(subset(df[, i], subset = factor != subset)) == 0) {
-      temp <- as.data.frame(proportions(table(subset(
-        df[, i], factor == subset
-      ))))
-      result <- rbind(result, c(colnames(df)[i], mean(subset(df[, i], subset = factor == subset)), 1 - temp$Freq))
+  check.profile(df)
+  check.factor(factor, nrow(df))
+  if (length(subset) != 1) {
+    stop("subset must name exactly one level of factor", call. = FALSE)
+  }
+  result <- data.frame("ID" = character(0), "Mean" = numeric(0), "Prevalence" = numeric(0),
+                       stringsAsFactors = FALSE)
+
+  in.group <- !is.na(factor) & factor == subset
+  out.group <- !is.na(factor) & factor != subset
+
+  for (i in seq_len(ncol(df))) {
+    x <- df[[i]]
+    if (sum(x[out.group]) == 0) {
+      in.values <- x[in.group]
+      prev <- mean(in.values > 0)
+      result <- rbind(result, data.frame(
+        "ID" = colnames(df)[i],
+        "Mean" = mean(in.values),
+        "Prevalence" = prev,
+        stringsAsFactors = FALSE
+      ))
     }
   }
-  result <- result[-1, ]
-  
+
   return(result)
 }
 
-z.score.rep <- function(df, factor, cutoff = 0.95, cov = 0.5, pathway_list) {
-  library(foreach)
-  library(doParallel)
-  
+##z.score.rep: pathway-level Z-score enrichment of one-sided permutation tests
+##Usage: z.score.rep(df, factor, pathway_list, cutoff = 0.95, cov = 0.5,
+##                  n.perm = 1000, seed = 125, ncore = ...)
+##`pathway_list` is the pathway table of pathway.list.xlsx (map / ko_count / ko
+##  / anno). The zero model is reproducible through `seed`; results carry both
+##  raw and FDR-adjusted p values derived from the adjusted Z scores.
+z.score.rep <- function(df, factor, pathway_list, cutoff = 0.95, cov = 0.5,
+                        n.perm = 1000, seed = 125, ncore = default.ncore()) {
+  check.profile(df)
+  check.factor(factor, nrow(df))
+  if (!is.data.frame(pathway_list) || !all(c("map", "ko_count", "ko") %in% colnames(pathway_list))) {
+    stop("pathway_list must be a data.frame with columns map / ko_count / ko (see pathway.list.xlsx)",
+         call. = FALSE)
+  }
+  if (!is.numeric(cutoff) || length(cutoff) != 1 || cutoff <= 0 || cutoff >= 1) {
+    stop("cutoff must be a single number in (0, 1)", call. = FALSE)
+  }
+  n.perm <- as.integer(n.perm)[1]
+  if (is.na(n.perm) || n.perm < 1) {
+    stop("n.perm must be a positive integer", call. = FALSE)
+  }
+
   temp_test <- two.way.test(df,
                             factor,
                             method = "perm",
-                            alt = "greater")
-  temp_test$Z.score <- qnorm(1 - temp_test$p.value)
-  temp_test <- subset(temp_test, subset = temp_test$Z.score > -Inf)
-  
-  cl <- makeCluster(detectCores(), methods = F, useXDR = F)
-  registerDoParallel(cl)
+                            alt = "greater",
+                            ncore = ncore)
+  ##Truncate p = 0 so that the normal quantile stays finite
+  temp_test$Z.score <- stats::qnorm(pmax(temp_test$p.value, .Machine$double.eps),
+                                    lower.tail = FALSE)
+  temp_test <- temp_test[!is.na(temp_test$Z.score) & temp_test$Z.score > -Inf, , drop = FALSE]
+
+  ##Pathway coverage first (its cluster is closed before the next one opens)
+  temp_cov <- pathway.cov(colnames(df), pathway_list, ncore = ncore)
+
+  cl <- make.cluster(ncore)
+  on.exit(stop.cluster(cl), add = TRUE)
+  `%dopar%` <- foreach::`%dopar%`
   temp_z <-
-    foreach (i = 1:nrow(pathway_list), .combine = "c") %dopar% {
+    foreach::foreach (i = seq_len(nrow(pathway_list)), .combine = "c") %dopar% {
       sum(temp_test$Z.score[temp_test$ID %in% unlist(strsplit(pathway_list$ko[i], ","))]) / sqrt(pathway_list$ko_count[i])
     }
   names(temp_z) <- pathway_list$map
+  ##Reproducible zero model: one seed per pathway drawn from `seed`
+  seeds <- local({
+    set.seed(seed)
+    sample.int(.Machine$integer.max, nrow(pathway_list))
+  })
   temp_z.adj <-
-    foreach(i = 1:nrow(pathway_list), .combine = "c") %dopar% {
+    foreach::foreach (i = seq_len(nrow(pathway_list)), .combine = "c") %dopar% {
+      set.seed(seeds[i])
       temp = 0
-      set.seed(125)
-      for (j in 1:1000) {
+      for (j in seq_len(n.perm)) {
         temp[j] <-
           sum(sample(temp_test$Z.score, pathway_list$ko_count[i])) / sqrt(pathway_list$ko_count[i])
       }
       (temp_z[i] - mean(temp)) / sd(temp)
     }
-  stopCluster(cl)
-  
-  temp_cov <- pathway.cov(colnames(df))
+
   result <- as.data.frame(cbind(temp_z, temp_z.adj, temp_cov))
   colnames(result) <- c("z.score", "z.score.adj", "pathway.cov")
-  
-  result <- subset(result, subset = pathway.cov > cov)
-  result <- subset(result, subset = abs(result$z.score.adj) > qnorm(1 - (1 - cutoff) / 2))
-  
+  ##Two-sided p values from the adjusted Z scores, FDR-corrected over pathways
+  result$p.value <- 2 * stats::pnorm(-abs(result$z.score.adj))
+  result$Adj.p.value <- stats::p.adjust(result$p.value, method = "fdr")
+
+  keep <- result$pathway.cov > cov &
+    abs(result$z.score.adj) > stats::qnorm(1 - (1 - cutoff) / 2)
+  result <- result[keep, , drop = FALSE]
+
   return(result)
 }
