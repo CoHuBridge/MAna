@@ -101,6 +101,89 @@ log2.fold.change <- function(df, factor) {
   out
 }
 
+group.prevalence <- function(x, factor, min_abund = 0) {
+  ##Fraction of samples with a value above `min_abund`, per factor level
+  vapply(levels(factor), function(lv) {
+    gv <- x[!is.na(factor) & factor == lv]
+    if (length(gv) == 0) NA_real_ else mean(gv > min_abund)
+  }, numeric(1))
+}
+
+resolve.covar <- function(covar, df, env = parent.frame()) {
+  ##Normalize `covar` to a covariate data.frame (A6). Accepted forms: a
+  ##  data.frame/matrix of covariates (one row per sample, any number of
+  ##  columns) or a non-empty character vector of names. Names are taken from
+  ##  the columns of `df` first (the natural expectation) and otherwise
+  ##  resolved in the calling environment (the legacy global vector form).
+  ##  Returns list(data, from_df): the covariate table plus the names consumed
+  ##  from `df` (those columns are covariates, not features under test).
+  reserved <- c(".resp", ".grp")
+  from_df <- character(0)
+  if (is.matrix(covar)) {
+    covar <- as.data.frame(covar, stringsAsFactors = FALSE)
+  }
+  if (is.data.frame(covar)) {
+    cov_df <- covar
+  } else if (is.character(covar) && length(covar) >= 1 && !anyNA(covar)) {
+    if (anyDuplicated(covar) > 0) {
+      stop("covar names must be unique", call. = FALSE)
+    }
+    from_df <- intersect(covar, colnames(df))
+    cols <- lapply(covar, function(nm) {
+      if (nm %in% colnames(df)) {
+        return(df[[nm]])
+      }
+      val <- tryCatch(get(nm, envir = env, inherits = TRUE),
+                      error = function(e) NULL)
+      if (is.null(val)) {
+        stop("covariate '", nm, "' is not a column of df and no object of that ",
+             "name was found in the calling environment; pass a covariate ",
+             "data.frame to `covar` instead", call. = FALSE)
+      }
+      if (length(val) != nrow(df)) {
+        stop("covariate '", nm, "' must have length ", nrow(df),
+             " (one per row of df), got ", length(val), call. = FALSE)
+      }
+      val
+    })
+    names(cols) <- covar
+    cov_df <- data.frame(cols, check.names = FALSE, stringsAsFactors = FALSE)
+  } else {
+    stop("covar must be a data.frame/matrix of covariates or a non-empty ",
+         "character vector of names", call. = FALSE)
+  }
+  ##Shared validation of the covariate table
+  if (nrow(cov_df) != nrow(df)) {
+    stop("covar must have ", nrow(df), " rows (one per row of df), got ",
+         nrow(cov_df), call. = FALSE)
+  }
+  if (ncol(cov_df) < 1) {
+    stop("covar must contain at least one covariate column", call. = FALSE)
+  }
+  if (is.null(colnames(cov_df)) || any(colnames(cov_df) == "") ||
+      anyDuplicated(colnames(cov_df)) > 0) {
+    stop("covar must have unique, non-empty column names", call. = FALSE)
+  }
+  if (any(colnames(cov_df) %in% reserved)) {
+    stop("covar column names collide with internal model names: ",
+         paste(intersect(colnames(cov_df), reserved), collapse = ", "),
+         call. = FALSE)
+  }
+  bad <- vapply(cov_df, function(x) {
+    !(is.numeric(x) || is.factor(x) || is.character(x) || is.logical(x))
+  }, logical(1))
+  if (any(bad)) {
+    stop("covar columns must be numeric, factor, character or logical: ",
+         paste(colnames(cov_df)[bad], collapse = ", "), call. = FALSE)
+  }
+  ##character columns become factors so lm stays quiet and explicit
+  cov_df[] <- lapply(cov_df, function(x) if (is.character(x)) base::factor(x) else x)
+  if (anyNA(cov_df)) {
+    warning("covar contains NA values; lm will drop the affected rows", call. = FALSE)
+  }
+  list(data = cov_df, from_df = from_df)
+}
+
 row.subset <- function(x, keep) {
   ##Keep rows of a table (or elements of a vector) by a logical vector
   if (is.data.frame(x) || is.matrix(x)) {
@@ -152,18 +235,31 @@ stop.cluster <- function(cl) {
 
 ##ancova.test: feature-wise ANCOVA, testing `factor` with covariates `covar`
 ##Usage: ancova.test(df, factor, covar, trim = TRUE)
-##`covar` is a character vector of covariate names resolved where the functions
-##  are defined (usually the global environment).
+##`covar` is a covariate data.frame/matrix (any number of columns, one row per
+##  sample) or a non-empty character vector of names. Names are resolved from
+##  the columns of `df` first - such columns are consumed as covariates and
+##  excluded from testing - and otherwise from the calling environment (the
+##  legacy global vector form, still supported). Nothing outside the arguments
+##  is required (A6).
 ancova.test <- function(df, factor, covar, trim = TRUE) {
   check.profile(df)
   check.factor(factor, nrow(df), reserved = c("ID", "p.value", "Adj.p.value"))
-  if (!is.character(covar) || length(covar) < 1) {
-    stop("covar must be a non-empty character vector of covariate names", call. = FALSE)
+  cv <- resolve.covar(covar, df, env = parent.frame())
+  cov_df <- cv$data
+  if (length(cv$from_df) > 0) {
+    warning(length(cv$from_df), " covariate column(s) taken from `df` and ",
+            "excluded from testing: ", paste(cv$from_df, collapse = ", "),
+            call. = FALSE)
+  }
+  features <- setdiff(colnames(df), cv$from_df)
+  if (length(features) == 0) {
+    stop("no feature column left to test: every column of df was taken as a ",
+         "covariate", call. = FALSE)
   }
   ##Prepare a blank data.frame for results
   result <-
     data.frame(
-      "ID" = colnames(df),
+      "ID" = features,
       "p.value" = NA_real_,
       "Adj.p.value" = NA_real_,
       stringsAsFactors = FALSE
@@ -173,17 +269,20 @@ ancova.test <- function(df, factor, covar, trim = TRUE) {
   }
   skipped <- 0L
   ##Perform ANCOVA column by column
-  for (i in seq_len(ncol(df))) {
-    if (sum(df[[i]], na.rm = TRUE) == 0) {
+  for (i in seq_along(features)) {
+    values <- df[[features[i]]]
+    if (sum(values, na.rm = TRUE) == 0) {
       skipped <- skipped + 1L
       next()
     }
-    ##Build the formulas inside the loop so the response is column i for sure
-    fml_w_factor <- reformulate(c("factor", covar), response = sprintf("df[, %d]", i))
-    fml_wo_factor <- reformulate(covar, response = sprintf("df[, %d]", i))
-    temp <- stats::anova(stats::lm(fml_w_factor), stats::lm(fml_wo_factor))
+    ##Model frame + formulas built inside the loop, response is this feature
+    md <- data.frame(.resp = values, .grp = factor, cov_df, check.names = FALSE)
+    fml_w_factor <- reformulate(c(".grp", colnames(cov_df)), response = ".resp")
+    fml_wo_factor <- reformulate(colnames(cov_df), response = ".resp")
+    temp <- stats::anova(stats::lm(fml_w_factor, data = md),
+                         stats::lm(fml_wo_factor, data = md))
     result$p.value[i] <- temp[["Pr(>F)"]][2]
-    m <- group.means(df[[i]], factor)
+    m <- group.means(values, factor)
     result[i, names(m)] <- m
   }
   if (skipped > 0) {
@@ -437,6 +536,46 @@ dataset.trim <- function (dataset, factor) {
   }
 
   return(result)
+}
+
+##feature.filter: drop features below a prevalence threshold (B10)
+##Usage: feature.filter(df, factor = NULL, min_prevalence = 0.1, min_abund = 0)
+##A feature is present in a sample when its value is above `min_abund`; its
+##  prevalence is the fraction of samples where it is present. With `factor`
+##  a feature is kept only when its prevalence reaches `min_prevalence` in
+##  every group (the same criterion as the prevalence filter of
+##  two.way.test(method = "perm")); without `factor` the overall prevalence
+##  decides. This helper is the documented precondition for the feature-wise
+##  tests - nothing is filtered silently inside the test functions (B10).
+feature.filter <- function(df, factor = NULL, min_prevalence = 0.1, min_abund = 0) {
+  check.profile(df)
+  if (!is.numeric(min_prevalence) || length(min_prevalence) != 1 ||
+      is.na(min_prevalence) || min_prevalence < 0 || min_prevalence > 1) {
+    stop("min_prevalence must be a single number in [0, 1]", call. = FALSE)
+  }
+  if (!is.numeric(min_abund) || length(min_abund) != 1 || is.na(min_abund)) {
+    stop("min_abund must be a single number", call. = FALSE)
+  }
+  if (is.null(factor)) {
+    keep <- vapply(df, function(x) mean(x > min_abund) >= min_prevalence,
+                   logical(1))
+  } else {
+    check.factor(factor, nrow(df))
+    keep <- vapply(df, function(x) {
+      prev <- group.prevalence(x, factor, min_abund)
+      prev <- prev[!is.na(prev)]
+      length(prev) > 0 && min(prev) >= min_prevalence
+    }, logical(1))
+  }
+  dropped <- names(keep)[!keep]
+  if (length(dropped) > 0) {
+    warning("feature.filter: ", length(dropped), " of ", length(keep),
+            " feature(s) below the prevalence threshold dropped: ",
+            paste(utils::head(dropped, 5), collapse = ", "),
+            if (length(dropped) > 5) ", ..." else "",
+            call. = FALSE)
+  }
+  df[, keep, drop = FALSE]
 }
 
 ##metric.individual: two-group test of one metric within each level of `grouping`
@@ -913,6 +1052,26 @@ two.way.test <- function(df,
   if (nlevels(factor) != 2) {
     stop("factor must have exactly 2 levels for two.way.test, got ", nlevels(factor),
          call. = FALSE)
+  }
+  if (method %in% c("t", "wilcox")) {
+    ##B10: sparsity warning only - nothing is filtered here. The criterion is
+    ##  the one of the "perm" branch: prevalence below 0.1 in at least one
+    ##  group (all-zero features are already covered by the skip warning).
+    prev_ok <- vapply(df, function(x) {
+      prev <- group.prevalence(x, factor, 0)
+      prev <- prev[!is.na(prev)]
+      length(prev) > 0 && min(prev) >= 0.1 && sum(x, na.rm = TRUE) != 0
+    }, logical(1))
+    sparse <- names(prev_ok)[!prev_ok]
+    if (length(sparse) > 0) {
+      warning(length(sparse), " sparse feature(s): prevalence below 0.1 in at ",
+              "least one group (", paste(utils::head(sparse, 5), collapse = ", "),
+              if (length(sparse) > 5) ", ..." else "",
+              "); their ", method, " p-values rest on heavily tied/zero-inflated ",
+              "data and are unreliable. They are still tested (nothing is ",
+              "filtered silently); consider feature.filter() first (B10)",
+              call. = FALSE)
+    }
   }
 
   ##Prepare a blank data.frame for results

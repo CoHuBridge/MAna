@@ -37,13 +37,14 @@ When you have multiple profiles for the same set of samples, you may also combin
 |---|---|
 | `two.way.test` | two-group feature-wise test (wilcox / t / permutation), FDR and log2 fold change |
 | `multi.way.test` | multi-group feature-wise Kruskal-Wallis with per-group means |
-| `anova.test`, `ancova.test` | feature-wise (C)ANOVA with per-group means |
+| `anova.test`, `ancova.test` | feature-wise (C)ANOVA with per-group means; `ancova.test` takes its covariates self-contained (data.frame or names) |
 | `metric.overall`, `metric.individual` | test of one metric between two groups, overall or within levels of a grouping factor, with a ready-to-use plot |
 | `b.diver` | within-group pairwise beta diversity with a significance test and plot |
 | `multi.adonis`, `multi.co.adonis` | pairwise PERMANOVA (vegan::adonis2), optionally covariate-adjusted |
 | `nmds.plot`, `pcoa.plot` | ordination with confidence ellipses |
 | `build.network` | co-occurrence network from correlation and p-value matrices, with centrality colours |
 | `dataset.subset`, `dataset.trim` | sample filtering across all tables of a dataset |
+| `feature.filter` | feature filtering by prevalence (the documented precondition step for the feature-wise tests) |
 | `unique.find` | features unique to one group, with mean and prevalence |
 | `pathway.cov`, `z.score.rep` | KO coverage of KEGG pathways and pathway-level Z-score enrichment (`pathway.list.xlsx`) |
 
@@ -54,6 +55,8 @@ When you have multiple profiles for the same set of samples, you may also combin
 - **Statistics** are the lab defaults: FDR = "fdr", log2 ratio of group means as fold change, significance stars ns / \* / \*\* / \*\*\*, palette "Dark2", |r| > 0.6 and adjusted p < 0.05 for network edges. All of them are now regular parameters; the defaults are unchanged (see NEWS.md for the two deliberate changes).
 - **Zero means** in a fold-change denominator return `Inf` (or `NA` when both groups are zero) with a warning, never a silent `NaN`.
 - **Skipped features** (all-zero columns, rare features in the permutation test, rows dropped by `trim = TRUE`) are counted in a warning instead of being dropped silently.
+- **Covariates** (`ancova.test`) are passed self-contained: a covariate data.frame/matrix (one row per sample, any number of columns) or a character vector of names resolved from the columns of `df` (consumed as covariates, excluded from testing) or from the calling environment (the legacy global vector form). No hidden global objects are required.
+- **Sparse features**: the feature-wise tests never filter silently. `feature.filter()` is the explicit precondition step, and `two.way.test(method = "t"/"wilcox")` warns about features with a prevalence below 0.1 in at least one group.
 - **Reproducibility**: `z.score.rep()` draws one seed per pathway from its `seed` argument, so parallel runs give identical results.
 - **Parallel work** (`pathway.cov`, `z.score.rep`, `two.way.test(method = "perm")`) uses `ncore` workers (default: all cores but one, override with `options(mc.cores = n)`), and restores the sequential foreach backend afterwards.
 - **`b.diver` caveat**: within-group pairwise distances share samples, so the wilcox/kruskal p-values are anti-conservative (pseudoreplication). The current default is kept for continuity; a `betadisper`-based upgrade is planned.

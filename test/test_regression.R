@@ -66,6 +66,42 @@ test_that("ancova.test builds its formulas in the loop (D10)", {
   rm("cov.depth", envir = globalenv())
 })
 
+test_that("ancova.test accepts a covariate data.frame (A6)", {
+  cov_df <- data.frame(depth = stats::rnorm(n), pH = stats::runif(n, 5, 8))
+  res <- ancova.test(prof, grp, covar = cov_df)
+  manual <- stats::anova(stats::lm(prof[[1]] ~ grp + cov_df$depth + cov_df$pH),
+                         stats::lm(prof[[1]] ~ cov_df$depth + cov_df$pH))[["Pr(>F)"]][2]
+  expect_equal(res$p.value[res$ID == "F1"], manual)
+  expect_identical(colnames(res), c("ID", "p.value", "Adj.p.value", "A", "B"))
+})
+
+test_that("ancova.test resolves covariate names from df columns (A6)", {
+  prof2 <- prof
+  prof2$depth <- stats::rnorm(n)
+  expect_warning(res <- ancova.test(prof2, grp, covar = "depth"), "covariate")
+  manual <- stats::anova(stats::lm(prof[[1]] ~ grp + prof2$depth),
+                         stats::lm(prof[[1]] ~ prof2$depth))[["Pr(>F)"]][2]
+  expect_equal(res$p.value[res$ID == "F1"], manual)
+  ##the covariate column is consumed as a covariate, not tested as a feature
+  expect_false("depth" %in% res$ID)
+})
+
+test_that("ancova.test keeps legacy global vectors working (A6)", {
+  assign("cov.depth", stats::rnorm(n), envir = globalenv())
+  res <- ancova.test(prof, grp, covar = "cov.depth")
+  manual <- stats::anova(stats::lm(prof[[1]] ~ grp + cov.depth),
+                         stats::lm(prof[[1]] ~ cov.depth))[["Pr(>F)"]][2]
+  expect_equal(res$p.value[res$ID == "F1"], manual)
+  rm("cov.depth", envir = globalenv())
+})
+
+test_that("ancova.test gives an actionable error for unresolvable covariates (A6)", {
+  expect_error(ancova.test(prof, grp, covar = "no.such.covariate"),
+               "data.frame")
+  expect_error(ancova.test(prof, grp, covar = data.frame(a = 1:3)),
+               "row")
+})
+
 test_that("multi.way.test matches kruskal.test and reports group means", {
   res <- multi.way.test(prof, grp)
   manual <- stats::kruskal.test(prof[[2]] ~ grp)$p.value
@@ -126,6 +162,57 @@ test_that("paired defaults to FALSE so unequal group sizes work (B8)", {
   g <- grp[1:10]
   res <- two.way.test(uneq, g)
   expect_identical(nrow(res), 6L)
+})
+
+test_that("feature.filter drops features sparse in any group (B10)", {
+  sp <- data.frame(
+    dense = c(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13),
+    mid = c(0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 2),
+    sparse_a = c(rep(0, 6), 1:6),
+    row.names = paste0("S", 1:12)
+  )
+  ##group-wise: sparse_a has prevalence 0 in group A -> dropped
+  expect_warning(filtered <- feature.filter(sp, grp, min_prevalence = 0.1),
+                 "drop")
+  expect_identical(colnames(filtered), c("dense", "mid"))
+  ##without a factor the overall prevalence decides: 6/12 for sparse_a
+  filtered2 <- feature.filter(sp, factor = NULL, min_prevalence = 0.1)
+  expect_identical(colnames(filtered2), c("dense", "mid", "sparse_a"))
+  ##min_abund sets the presence threshold: mid is all values <= 2
+  expect_warning(filtered3 <- feature.filter(sp, grp, min_prevalence = 0.1,
+                                             min_abund = 2),
+                 "drop")
+  expect_identical(colnames(filtered3), "dense")
+})
+
+test_that("two.way.test warns about sparse features in t/wilcox branches (B10)", {
+  sp <- data.frame(
+    dense = c(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13),
+    mid = c(0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 2),
+    sparse_a = c(rep(0, 6), 1:6),
+    row.names = paste0("S", 1:12)
+  )
+  expect_warning(res <- two.way.test(sp, grp, method = "t"), "sparse")
+  ##the sparse feature is NOT silently filtered: it stays in the result
+  expect_identical(res$ID, c("dense", "mid", "sparse_a"))
+  ##wilcox branch warns too (manual capture: the ties warning may co-occur)
+  w <- character(0)
+  res2 <- withCallingHandlers(two.way.test(sp, grp, method = "wilcox"),
+    warning = function(wr) {
+      w <<- c(w, conditionMessage(wr))
+      invokeRestart("muffleWarning")
+    })
+  expect_true(any(grepl("sparse", w)))
+  expect_true("sparse_a" %in% res2$ID)
+  ##dense data triggers no sparsity warning
+  w2 <- character(0)
+  withCallingHandlers(two.way.test(sp[, c("dense", "mid"), drop = FALSE], grp,
+                                   method = "t"),
+    warning = function(wr) {
+      w2 <<- c(w2, conditionMessage(wr))
+      invokeRestart("muffleWarning")
+    })
+  expect_true(length(w2) == 0)
 })
 
 test_that("unknown method strings are rejected instead of ignored (rule 2)", {

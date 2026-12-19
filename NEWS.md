@@ -1,5 +1,35 @@
 # MAna NEWS
 
+## MAna 0.1.2 (2026-12-19)
+
+Short follow-up to 0.1.1 closing the two open correctness items of the code
+review (A6, B10): self-contained covariates for `ancova.test()` and an explicit
+prevalence filter with sparsity warnings.
+
+### Behaviour changes
+
+* `ancova.test()` accepts a covariate data.frame/matrix (any number of
+  columns, one row per sample) or a character vector of names. Names are
+  resolved from the columns of `df` first - such columns are consumed as
+  covariates and excluded from testing, with a warning - and otherwise from
+  the calling environment, so the legacy global vector form keeps working
+  unchanged. The hidden requirement that every covariate exists as a global
+  vector is gone (A6). Internal: the ANCOVA models are fitted on an explicit
+  model frame instead of formula strings that reference `df[, i]`.
+* `two.way.test(method = "t"/"wilcox")` warns when a feature has a prevalence
+  below 0.1 in at least one group (the same threshold as the prevalence
+  filter of `method = "perm"`): such features are still tested - nothing is
+  filtered silently - but their p-values rest on heavily tied, zero-inflated
+  data. All-zero features keep their separate skip warning (B10).
+
+### New functions
+
+* `feature.filter(df, factor = NULL, min_prevalence = 0.1, min_abund = 0)`
+  drops features below a prevalence threshold: per group when `factor` is
+  given (a feature is kept only when every group reaches `min_prevalence`),
+  overall otherwise. `min_abund` sets the presence threshold. It is the
+  documented precondition step for the feature-wise tests (B10).
+
 ## MAna 0.1.1 (2026-12-04)
 
 Correctness and compatibility release: every function of the single-file
