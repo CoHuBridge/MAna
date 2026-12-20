@@ -39,11 +39,13 @@ When you have multiple profiles for the same set of samples, you may also combin
 | `multi.way.test` | multi-group feature-wise Kruskal-Wallis with per-group means |
 | `anova.test`, `ancova.test` | feature-wise (C)ANOVA with per-group means; `ancova.test` takes its covariates self-contained (data.frame or names) |
 | `metric.overall`, `metric.individual` | test of one metric between two groups, overall or within levels of a grouping factor, with a ready-to-use plot |
-| `b.diver` | within-group pairwise beta diversity with a significance test and plot |
-| `multi.adonis`, `multi.co.adonis` | pairwise PERMANOVA (vegan::adonis2), optionally covariate-adjusted |
+| `b.diver` | beta diversity with a dispersion test (`betadisper` + `permutest`, default) or the legacy pairwise distances, and a plot |
+| `multi.adonis`, `multi.co.adonis` | pairwise PERMANOVA (vegan::adonis2), `multi.co.adonis` adjusted for any number of covariates |
 | `nmds.plot`, `pcoa.plot` | ordination with confidence ellipses |
 | `build.network` | co-occurrence network from correlation and p-value matrices, with centrality colours |
 | `dataset.subset`, `dataset.trim` | sample filtering across all tables of a dataset |
+| `as_dataset`, `mana_example` | tagged dataset container (`ds[i]` subsets samples) and a synthetic example dataset |
+| `mana_test`, `mana_ordination`, `mana_network` | return classes of the test / ordination / network results, with `print()`, `as.data.frame()` and `plot()` methods |
 | `feature.filter` | feature filtering by prevalence (the documented precondition step for the feature-wise tests) |
 | `unique.find` | features unique to one group, with mean and prevalence |
 | `pathway.cov`, `z.score.rep` | KO coverage of KEGG pathways and pathway-level Z-score enrichment (`pathway.list.xlsx`) |
@@ -56,10 +58,11 @@ When you have multiple profiles for the same set of samples, you may also combin
 - **Zero means** in a fold-change denominator return `Inf` (or `NA` when both groups are zero) with a warning, never a silent `NaN`.
 - **Skipped features** (all-zero columns, rare features in the permutation test, rows dropped by `trim = TRUE`) are counted in a warning instead of being dropped silently.
 - **Covariates** (`ancova.test`) are passed self-contained: a covariate data.frame/matrix (one row per sample, any number of columns) or a character vector of names resolved from the columns of `df` (consumed as covariates, excluded from testing) or from the calling environment (the legacy global vector form). No hidden global objects are required.
+- **Return classes** (since v0.2.0): test results carry the class `mana_test` (tidy table or `list(test, plot)` bundle), ordinations `mana_ordination` (still plain ggplots, with `points` / `eig` / `stress` attributes), networks `mana_network` (with `edges` / `topo` tables). Old access patterns - columns, `$test` / `$plot`, ggplot operations - are unchanged; `as.data.frame()` tidies any result and `attr(x, "method")` records the statistics used.
 - **Sparse features**: the feature-wise tests never filter silently. `feature.filter()` is the explicit precondition step, and `two.way.test(method = "t"/"wilcox")` warns about features with a prevalence below 0.1 in at least one group.
 - **Reproducibility**: `z.score.rep()` draws one seed per pathway from its `seed` argument, so parallel runs give identical results.
 - **Parallel work** (`pathway.cov`, `z.score.rep`, `two.way.test(method = "perm")`) uses `ncore` workers (default: all cores but one, override with `options(mc.cores = n)`), and restores the sequential foreach backend afterwards.
-- **`b.diver` caveat**: within-group pairwise distances share samples, so the wilcox/kruskal p-values are anti-conservative (pseudoreplication). The current default is kept for continuity; a `betadisper`-based upgrade is planned.
+- **`b.diver` caveat**: the default (`test = "betadisper"`) is a proper dispersion test. The legacy `test = "pairwise"` wilcox/kruskal on within-group pairwise distances is kept for continuity only: those distances share samples, so its p-values are anti-conservative (pseudoreplication).
 - **`multi.adonis`**: `by = "terms"` (default) reproduces the sequential sums of squares of the retired `vegan::adonis`; `by = "margin"` gives marginal tests. Requires vegan >= 2.5.
 
 ## Testing

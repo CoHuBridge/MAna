@@ -1,5 +1,52 @@
 # MAna NEWS
 
+## MAna 0.2.0 (2026-12-20)
+
+Mid-term release: the betadisper default for `b.diver()`, unified return
+classes, multi-covariate PERMANOVA, roxygen2 documentation and a synthetic
+example dataset. This is the release node at which the return structures
+carry classes and metadata (the compatibility promise of 0.1.x); every old
+access pattern keeps working.
+
+### Behaviour changes
+
+* `b.diver()` now runs `vegan::betadisper` + `permutest` by default (B6): a
+  proper test of the homogeneity of multivariate dispersions, free of the
+  pseudoreplication of the pairwise distances. `test = "pairwise"` restores
+  the v0.1.x wilcox/kruskal on the within-group pairwise distances (still
+  anti-conservative - kept for continuity only). The plot shows the distances
+  to the group centroid; `n.perm` controls the permutation count.
+* Return objects carry classes and metadata (D8): feature-wise tables and
+  test+plot bundles are `mana_test`, ordinations are `mana_ordination` (still
+  plain ggplots), `build.network()` returns a `mana_network` with the
+  explicit `edges` and `topo` tables. Column access, `$test` / `$plot`
+  access and all ggplot operations keep working. `as.data.frame()` tidies
+  any result, `print()` gives a method summary, and `attr(x, "method")`
+  records the statistics used.
+* `multi.co.adonis()` accepts any number of covariates: a covariate
+  data.frame/matrix, a single vector (the v0.1.x form), or names resolved in
+  the calling environment - the same self-contained forms as
+  `ancova.test(covar = )`. The covariates enter the model first; results are
+  unchanged for the single-covariate form.
+
+### New functions and classes
+
+* `as_dataset()` validates and tags a dataset (named list of tables,
+  samples in rows); `ds[i]` subsets the samples across every table and the
+  tagged factor and metadata travel along. `dataset.subset()` /
+  `dataset.trim()` are now thin wrappers (plain lists in, plain lists out;
+  mana_dataset in, mana_dataset out).
+* `mana_example()` returns a deterministic synthetic dataset (profile,
+  factor, covariates, ko_list, pathway_list) for the examples and tests.
+* Return classes `mana_test` / `mana_ordination` / `mana_network` with
+  `print()`, `as.data.frame()` and `plot()` methods.
+
+### Documentation (D9)
+
+* roxygen2 blocks (parameters, return value, runnable examples) on all 18
+  public functions; the examples run on `mana_example()` and are covered by
+  the regression tests.
+
 ## MAna 0.1.2 (2026-12-19)
 
 Short follow-up to 0.1.1 closing the two open correctness items of the code

@@ -109,14 +109,16 @@ group.prevalence <- function(x, factor, min_abund = 0) {
   }, numeric(1))
 }
 
-resolve.covar <- function(covar, df, env = parent.frame()) {
+resolve.covar <- function(covar, n, df = NULL, env = parent.frame()) {
   ##Normalize `covar` to a covariate data.frame (A6). Accepted forms: a
   ##  data.frame/matrix of covariates (one row per sample, any number of
-  ##  columns) or a non-empty character vector of names. Names are taken from
-  ##  the columns of `df` first (the natural expectation) and otherwise
-  ##  resolved in the calling environment (the legacy global vector form).
-  ##  Returns list(data, from_df): the covariate table plus the names consumed
-  ##  from `df` (those columns are covariates, not features under test).
+  ##  columns), a single unnamed vector (wrapped as the column "cov"), or a
+  ##  non-empty character vector of names. Names are taken from the columns
+  ##  of `df` first (when `df` is given, the natural expectation) and
+  ##  otherwise resolved in the calling environment (the legacy global
+  ##  vector form). Returns list(data, from_df): the covariate table plus
+  ##  the names consumed from `df` (those columns are covariates, not
+  ##  features under test).
   reserved <- c(".resp", ".grp")
   from_df <- character(0)
   if (is.matrix(covar)) {
@@ -128,9 +130,11 @@ resolve.covar <- function(covar, df, env = parent.frame()) {
     if (anyDuplicated(covar) > 0) {
       stop("covar names must be unique", call. = FALSE)
     }
-    from_df <- intersect(covar, colnames(df))
+    if (!is.null(df)) {
+      from_df <- intersect(covar, colnames(df))
+    }
     cols <- lapply(covar, function(nm) {
-      if (nm %in% colnames(df)) {
+      if (!is.null(df) && nm %in% colnames(df)) {
         return(df[[nm]])
       }
       val <- tryCatch(get(nm, envir = env, inherits = TRUE),
@@ -140,21 +144,24 @@ resolve.covar <- function(covar, df, env = parent.frame()) {
              "name was found in the calling environment; pass a covariate ",
              "data.frame to `covar` instead", call. = FALSE)
       }
-      if (length(val) != nrow(df)) {
-        stop("covariate '", nm, "' must have length ", nrow(df),
-             " (one per row of df), got ", length(val), call. = FALSE)
+      if (length(val) != n) {
+        stop("covariate '", nm, "' must have length ", n,
+             " (one per row of the data), got ", length(val), call. = FALSE)
       }
       val
     })
     names(cols) <- covar
     cov_df <- data.frame(cols, check.names = FALSE, stringsAsFactors = FALSE)
+  } else if (is.atomic(covar) && is.null(dim(covar)) && length(covar) >= 1) {
+    ##single unnamed covariate (the v0.1.x multi.co.adonis form)
+    cov_df <- data.frame(cov = covar, stringsAsFactors = FALSE)
   } else {
-    stop("covar must be a data.frame/matrix of covariates or a non-empty ",
-         "character vector of names", call. = FALSE)
+    stop("covar must be a data.frame/matrix of covariates, a single vector ",
+         "or a non-empty character vector of names", call. = FALSE)
   }
   ##Shared validation of the covariate table
-  if (nrow(cov_df) != nrow(df)) {
-    stop("covar must have ", nrow(df), " rows (one per row of df), got ",
+  if (nrow(cov_df) != n) {
+    stop("covar must have ", n, " rows (one per row of the data), got ",
          nrow(cov_df), call. = FALSE)
   }
   if (ncol(cov_df) < 1) {
@@ -231,6 +238,288 @@ stop.cluster <- function(cl) {
   invisible(NULL)
 }
 
+##Return classes, dataset container and example data ------------------------
+
+mana_test <- function(x, method, p.adjust = NULL, call = NULL) {
+  ##Wrap a test result (D8): a tidy data.frame (the feature-wise tables) or a
+  ##  list(test = , plot = ) bundle. Old access patterns stay valid - column
+  ##  access for tables, $test/$plot for bundles - and the statistics used
+  ##  are recorded in attr(x, "method"), "p.adjust" and "call".
+  if (is.data.frame(x)) {
+    class(x) <- c("mana_test", "data.frame")
+  } else if (is.list(x)) {
+    class(x) <- c("mana_test", "list")
+  } else {
+    stop("mana_test needs a data.frame or a list(test, plot) result", call. = FALSE)
+  }
+  attr(x, "method") <- method
+  attr(x, "p.adjust") <- p.adjust
+  attr(x, "call") <- call
+  x
+}
+
+mana_ordination <- function(p, points = NULL, eig = NULL, stress = NULL,
+                            dist = NULL, method = NULL, call = NULL) {
+  ##Wrap an ordination ggplot (D8). The object stays a plain ggplot (add
+  ##  layers, print, ggsave as usual); the coordinates and eigenvalues travel
+  ##  along as attributes ("points", "eig", "stress", "dist").
+  if (!inherits(p, "ggplot")) {
+    stop("mana_ordination needs a ggplot object", call. = FALSE)
+  }
+  attr(p, "points") <- points
+  attr(p, "eig") <- eig
+  attr(p, "stress") <- stress
+  attr(p, "dist") <- dist
+  attr(p, "method") <- method
+  attr(p, "call") <- call
+  class(p) <- c("mana_ordination", class(p))
+  p
+}
+
+mana_network <- function(x, edges = NULL, topo = NULL, call = NULL) {
+  ##Wrap a network result (D8): the list keeps networkGraph, eig, eigColor,
+  ##  bet, betColor and gains the explicit edge table and topology table.
+  if (!is.list(x)) {
+    stop("mana_network needs a result list", call. = FALSE)
+  }
+  x$edges <- edges
+  x$topo <- topo
+  attr(x, "call") <- call
+  class(x) <- c("mana_network", "list")
+  x
+}
+
+print.mana_test <- function(x, ...) {
+  ##Method summary first, then the result (tables truncated to 10 rows)
+  cat("MAna test: ", attr(x, "method"), "\n", sep = "")
+  if (!is.null(attr(x, "p.adjust"))) {
+    cat("p adjust: ", attr(x, "p.adjust"), "\n", sep = "")
+  }
+  if (is.data.frame(x)) {
+    out <- x
+    class(out) <- "data.frame"
+    shown <- utils::head(out, 10)
+    print.data.frame(shown)
+    if (nrow(out) > 10) {
+      cat("... ", nrow(out) - 10, " more row(s)\n", sep = "")
+    }
+  } else if (!is.null(x$test)) {
+    print(x$test)
+  }
+  invisible(x)
+}
+
+as.data.frame.mana_test <- function(x, row.names = NULL, optional = FALSE, ...) {
+  ##Tidy table out: the table itself, or the test component of a bundle
+  if (is.data.frame(x)) {
+    out <- x
+    class(out) <- "data.frame"
+    attr(out, "method") <- NULL
+    attr(out, "p.adjust") <- NULL
+    attr(out, "call") <- NULL
+    return(out)
+  }
+  tt <- x$test
+  if (is.data.frame(tt)) {
+    return(tt)
+  }
+  if (inherits(tt, "htest")) {
+    return(data.frame(method = tt$method,
+                      statistic = unname(tt$statistic[1]),
+                      p.value = tt$p.value,
+                      stringsAsFactors = FALSE))
+  }
+  if (inherits(tt, "permutest.betadisper")) {
+    tab <- as.data.frame(tt$tab)
+    tab$term <- rownames(tab)
+    rownames(tab) <- NULL
+    return(tab)
+  }
+  if (is.list(tt) && length(tt) > 0 && all(vapply(tt, inherits, logical(1), "htest"))) {
+    ##named list of htest objects (metric.individual)
+    rows <- lapply(names(tt), function(nm) {
+      e <- tt[[nm]]
+      data.frame(name = nm,
+                 method = e$method,
+                 statistic = unname(e$statistic[1]),
+                 p.value = e$p.value,
+                 stringsAsFactors = FALSE)
+    })
+    return(do.call(rbind, rows))
+  }
+  stop("cannot tidy this test component to a data.frame", call. = FALSE)
+}
+
+`[.mana_test` <- function(x, ...) {
+  ##Subsetting a test table keeps the class and the metadata (D8)
+  out <- NextMethod()
+  if (is.data.frame(out)) {
+    class(out) <- c("mana_test", "data.frame")
+    for (a in c("method", "p.adjust", "call")) {
+      attr(out, a) <- attr(x, a)
+    }
+  }
+  out
+}
+
+plot.mana_ordination <- function(x, ...) {
+  ##plot() shows the ordination; the object itself stays a ggplot (D8)
+  print(x)
+  invisible(x)
+}
+
+as_dataset <- function(dataset, factor = NULL, metadata = list()) {
+  ##Validate and tag a dataset (D8): a named (possibly nested) list of
+  ##  tables with the samples in the rows (the standard input convention).
+  ##  The optional `factor` and `metadata` travel with the object so `[` can
+  ##  subset them together with the tables.
+  if (!is.list(dataset) || length(dataset) == 0 ||
+      is.null(names(dataset)) || any(names(dataset) == "")) {
+    stop("dataset must be a named (possibly nested) list of tables", call. = FALSE)
+  }
+  n <- NULL
+  for (nm in names(dataset)) {
+    el <- dataset[[nm]]
+    if (is.list(el) && !is.data.frame(el)) {
+      next()
+    }
+    k <- if (is.data.frame(el) || is.matrix(el)) nrow(el) else length(el)
+    if (is.null(n)) {
+      n <- k
+    } else if (k != n) {
+      stop("dataset tables must share the same rows: '", nm, "' has ", k,
+           ", expected ", n, call. = FALSE)
+    }
+  }
+  if (!is.null(factor) && !is.null(n) && length(factor) != n) {
+    stop("factor must have length ", n, " (the rows of the tables), got ",
+         length(factor), call. = FALSE)
+  }
+  attr(dataset, "factor") <- factor
+  attr(dataset, "metadata") <- metadata
+  class(dataset) <- c("mana_dataset", "list")
+  dataset
+}
+
+dataset.nrow <- function(dataset) {
+  ##Number of samples (rows) of a dataset: the tagged factor or the first table
+  f <- attr(dataset, "factor")
+  if (!is.null(f)) {
+    return(length(f))
+  }
+  for (el in dataset) {
+    if (is.list(el) && !is.data.frame(el)) {
+      if (length(el) == 0) {
+        next()
+      }
+      el <- el[[1]]
+    }
+    return(if (is.data.frame(el) || is.matrix(el)) nrow(el) else length(el))
+  }
+  stop("dataset has no tables to count samples from", call. = FALSE)
+}
+
+dataset_rows <- function(dataset, keep) {
+  ##Row-subset every table of a dataset (nested lists stay nested)
+  result <- list()
+  for (i in names(dataset)) {
+    if (is.list(dataset[[i]]) && !is.data.frame(dataset[[i]])) {
+      result[[i]] <- lapply(dataset[[i]], row.subset, keep = keep)
+      names(result[[i]]) = names(dataset[[i]])
+    } else {
+      result[[i]] <- row.subset(dataset[[i]], keep = keep)
+    }
+  }
+  result
+}
+
+`[.mana_dataset` <- function(x, i, ...) {
+  ##Sample subsetting across every table (and the tagged factor): rows, not
+  ##  list elements - use $ or [[ for the elements themselves (D8).
+  n <- dataset.nrow(x)
+  keep <- if (is.logical(i)) {
+    if (length(i) != n) {
+      stop("logical index must have length ", n, " (the number of samples), ",
+           "got ", length(i), call. = FALSE)
+    }
+    !is.na(i) & i
+  } else if (is.numeric(i)) {
+    seq_len(n) %in% seq_len(n)[i]
+  } else {
+    stop("index the samples with a logical or numeric vector", call. = FALSE)
+  }
+  out <- dataset_rows(x, keep)
+  f <- attr(x, "factor")
+  if (!is.null(f)) {
+    attr(out, "factor") <- f[keep]
+  }
+  attr(out, "metadata") <- attr(x, "metadata")
+  class(out) <- c("mana_dataset", "list")
+  out
+}
+
+mana_example <- function(n.samples = 24, n.features = 30, seed = 20261220) {
+  ##A small synthetic dataset for the examples and the tests (D9): count-like
+  ##  features (five differential between the groups, five sparse), sample
+  ##  covariates, a KO list and a tiny pathway table. Deterministic for a
+  ##  given seed and independent of the caller's RNG state; replace it with
+  ##  your own de-identified data in real analyses.
+  if (n.samples %% 2 != 0) {
+    stop("n.samples must be even (two balanced groups)", call. = FALSE)
+  }
+  if (n.features < 10) {
+    stop("n.features must be at least 10", call. = FALSE)
+  }
+  old.seed <- if (exists(".Random.seed", envir = globalenv())) {
+    get(".Random.seed", envir = globalenv())
+  } else {
+    NULL
+  }
+  on.exit({
+    if (is.null(old.seed)) {
+      if (exists(".Random.seed", envir = globalenv())) {
+        rm(".Random.seed", envir = globalenv())
+      }
+    } else {
+      assign(".Random.seed", old.seed, envir = globalenv())
+    }
+  }, add = TRUE)
+  set.seed(seed)
+  factor <- base::factor(rep(c("Control", "Case"), each = n.samples / 2))
+  counts <- matrix(stats::rpois(n.samples * n.features, lambda = 25),
+                   nrow = n.samples)
+  ##five features differ between the groups, five are sparse
+  diff <- seq_len(5)
+  counts[as.character(factor) == "Case", diff] <-
+    counts[as.character(factor) == "Case", diff] + 30
+  sparse <- seq(n.features - 4, n.features)
+  for (j in sparse) {
+    counts[, j] <- stats::rbinom(n.samples, size = 1, prob = 0.15) *
+      stats::rpois(n.samples, lambda = 20)
+  }
+  profile <- as.data.frame(counts)
+  colnames(profile) <- paste0("F", seq_len(n.features))
+  rownames(profile) <- paste0("S", seq_len(n.samples))
+  covariates <- data.frame(
+    depth = round(stats::rnorm(n.samples, mean = 50, sd = 10), 2),
+    pH = round(stats::runif(n.samples, 5, 8), 2),
+    row.names = rownames(profile)
+  )
+  ko_list <- sprintf("K%05d", seq_len(20))
+  pathway_list <- data.frame(
+    map = c("map00010", "map00020", "map00030"),
+    ko_count = c(5, 5, 4),
+    ko = c(
+      paste(sprintf("K%05d", 1:5), collapse = ","),
+      paste(sprintf("K%05d", 6:10), collapse = ","),
+      paste(sprintf("K%05d", 11:14), collapse = ",")
+    ),
+    stringsAsFactors = FALSE
+  )
+  list(profile = profile, factor = factor, covariates = covariates,
+       ko_list = ko_list, pathway_list = pathway_list)
+}
+
 ##Analysis functions (alphabetical) -----------------------------------------
 
 ##ancova.test: feature-wise ANCOVA, testing `factor` with covariates `covar`
@@ -241,10 +530,23 @@ stop.cluster <- function(cl) {
 ##  excluded from testing - and otherwise from the calling environment (the
 ##  legacy global vector form, still supported). Nothing outside the arguments
 ##  is required (A6).
+##' Feature-wise ANCOVA: tests `factor` with covariates `covar` on every
+##' column of `df`.
+##' @param df profile table (rows = samples, columns = features).
+##' @param factor grouping factor, one value per sample.
+##' @param covar covariates: a data.frame/matrix (any number of columns, one
+##'   row per sample), or a character vector of names resolved from the
+##'   columns of `df` first (such columns are consumed as covariates and
+##'   excluded from testing) and otherwise from the calling environment.
+##' @param trim drop features without a p value (default TRUE).
+##' @return A mana_test data.frame: ID / p.value / Adj.p.value / group means.
+##' @examples
+##' ex <- mana_example()
+##' ancova.test(ex$profile, ex$factor, ex$covariates)
 ancova.test <- function(df, factor, covar, trim = TRUE) {
   check.profile(df)
   check.factor(factor, nrow(df), reserved = c("ID", "p.value", "Adj.p.value"))
-  cv <- resolve.covar(covar, df, env = parent.frame())
+  cv <- resolve.covar(covar, n = nrow(df), df = df, env = parent.frame())
   cov_df <- cv$data
   if (length(cv$from_df) > 0) {
     warning(length(cv$from_df), " covariate column(s) taken from `df` and ",
@@ -297,11 +599,19 @@ ancova.test <- function(df, factor, covar, trim = TRUE) {
   }
   result$Adj.p.value <- stats::p.adjust(result$p.value, method = "fdr")
 
-  return(result)
+  return(mana_test(result, method = "ANCOVA (feature-wise)", p.adjust = "fdr", call = match.call()))
 }
 
 ##anova.test: feature-wise one-way ANOVA on `factor`
 ##Usage: anova.test(df, factor, trim = TRUE)
+##' Feature-wise one-way ANOVA on `factor`.
+##' @param df profile table (rows = samples, columns = features).
+##' @param factor grouping factor, one value per sample.
+##' @param trim drop features without a p value (default TRUE).
+##' @return A mana_test data.frame: ID / p.value / Adj.p.value / group means.
+##' @examples
+##' ex <- mana_example()
+##' anova.test(ex$profile, ex$factor)
 anova.test <- function(df, factor, trim = TRUE) {
   check.profile(df)
   check.factor(factor, nrow(df), reserved = c("ID", "p.value", "Adj.p.value"))
@@ -340,26 +650,87 @@ anova.test <- function(df, factor, trim = TRUE) {
   }
   result$Adj.p.value <- stats::p.adjust(result$p.value, method = "fdr")
 
-  return(result)
+  return(mana_test(result, method = "ANOVA (feature-wise)", p.adjust = "fdr", call = match.call()))
 }
 
-##b.diver: within-group pairwise beta diversity with a significance test
-##Usage: b.diver(df, factor, method = "bray", ...)
-##Returns list(test, plot).
-####ATTENTION: the pairwise distances of one group share samples, so the
-##  wilcox/kruskal p-values are anti-conservative (pseudoreplication). The
-##  default is kept for continuity; a betadisper-based upgrade is planned.
+##b.diver: beta diversity with a significance test
+##' Beta diversity between groups: a proper dispersion test by default
+##' (vegan::betadisper + permutest on the distances to the group centroid),
+##' or the legacy wilcox/kruskal on within-group pairwise distances.
+##' @param df profile table (rows = samples, columns = features).
+##' @param factor grouping factor, one value per sample.
+##' @param method distance passed to vegan::vegdist (default "bray").
+##' @param pal palette for the boxes (default "Dark2").
+##' @param lab.x optional x axis label.
+##' @param lab.legend optional legend label.
+##' @param test "betadisper" (default since v0.2.0) or "pairwise".
+##' @param n.perm permutations of the betadisper test (default 999).
+##' @return list(test, plot) of class mana_test: `test` is the permutest
+##'   object (betadisper) or the wilcox/kruskal htest (pairwise), `plot` the
+##'   matching ggplot.
+##' @details test = "pairwise" keeps the v0.1.x behaviour. Its pairwise
+##'   distances share samples, so its p-values are anti-conservative
+##'   (pseudoreplication) - kept for continuity only.
+##' @examples
+##' ex <- mana_example()
+##' b.diver(ex$profile, ex$factor)
+##' b.diver(ex$profile, ex$factor, test = "pairwise")
 b.diver <-
   function(df,
            factor,
            method = "bray",
            pal = "Dark2",
            lab.x = NULL,
-           lab.legend = NULL)
+           lab.legend = NULL,
+           test = "betadisper",
+           n.perm = 999)
   {
     need.packages(c("vegan", "ggplot2", "ggpubr"))
     check.profile(df)
     check.factor(factor, nrow(df))
+    test <- match.arg(test, c("betadisper", "pairwise"))
+    if (!is.numeric(n.perm) || length(n.perm) != 1 || is.na(n.perm) || n.perm < 1) {
+      stop("n.perm must be a positive number of permutations", call. = FALSE)
+    }
+
+    result <- list()
+
+    if (test == "betadisper") {
+      ##Dispersion test: distances to the group centroid, no pseudoreplication
+      keep <- !is.na(factor)
+      if (sum(!keep) > 0) {
+        warning(sum(!keep), " sample(s) with NA factor dropped before betadisper",
+                call. = FALSE)
+      }
+      df2 <- row.subset(df, keep)
+      f2 <- droplevels(factor[keep])
+      if (nlevels(f2) < 2) {
+        stop("betadisper needs at least 2 groups of samples", call. = FALSE)
+      }
+      bd <- vegan::betadisper(vegan::vegdist(df2, method = method), f2)
+      pt <- vegan::permutest(bd, permutations = n.perm)
+      p <- pt$tab["Groups", "Pr(>F)"]
+      dist_list <- data.frame(
+        dist = as.numeric(bd$distances),
+        group = f2,
+        stringsAsFactors = FALSE
+      )
+      result["test"] <- list(pt)
+      result["plot"] <- list(
+        ggplot2::ggplot(dist_list, ggplot2::aes(x = group, y = dist)) +
+          ggplot2::scale_fill_brewer(palette = pal) +
+          ggplot2::geom_boxplot(ggplot2::aes(fill = group)) +
+          ggplot2::labs(x = lab.x, y = "Distance to group centroid",
+                        fill = lab.legend,
+                        title = paste0("betadisper permutest: p = ", signif(p, 3),
+                                       " ", p.signif(p)))
+      )
+      return(mana_test(result,
+                       method = paste0("betadisper + permutest (", method, ")"),
+                       call = match.call()))
+    }
+
+    ##test = "pairwise": within-group pairwise distances (v0.1.x behaviour)
     ##Split the input data.frame by the factor
     dist_list <- do.call(rbind, lapply(levels(factor), function(lv) {
       df_sub <- row.subset(df, !is.na(factor) & factor == lv)
@@ -378,13 +749,11 @@ b.diver <-
       stop("no group has enough samples to compute within-group distances", call. = FALSE)
     }
 
-    result <- list()
-
     if (length(levels(factor)) == 2) {
       ##While there are two groups in the factor
       result["test"] <-
         list(stats::wilcox.test(dist ~ group, data = dist_list))
-      test <-
+      annot <-
         data.frame(
           group1 = levels(factor)[1],
           group2 = levels(factor)[2],
@@ -393,14 +762,14 @@ b.diver <-
           p.signif = NA_character_,
           stringsAsFactors = FALSE
         )
-      test$p.signif <- p.signif(test$p)
+      annot$p.signif <- p.signif(annot$p)
 
       result["plot"] <- list(
         ggplot2::ggplot(dist_list, ggplot2::aes(x = group, y = dist)) +
           ggplot2::scale_fill_brewer(palette = pal) +
           ggplot2::geom_boxplot(ggplot2::aes(fill = group)) +
           ggplot2::labs(x = lab.x, y = "Beta Diversity", fill = lab.legend) +
-          ggpubr::stat_pvalue_manual(test, label = "p.signif", hide.ns = TRUE)
+          ggpubr::stat_pvalue_manual(annot, label = "p.signif", hide.ns = TRUE)
       )
     } else {
       ##While there are three or more groups in the factor
@@ -415,7 +784,9 @@ b.diver <-
       )
     }
 
-    return(result)
+    return(mana_test(result,
+                     method = "pairwise within-group distances (wilcox/kruskal)",
+                     call = match.call()))
   }
 
 ##build.network: co-occurrence network from aligned correlation and p matrices
@@ -423,6 +794,20 @@ b.diver <-
 ##                     cor.perfect = 0.9999, p.adjust.method = "BH")
 ##The two matrices must share the same square shape and dimnames; the upper
 ##  triangle is turned into an explicit edge table (ID1 / ID2 / cor / p).
+##' Co-occurrence network from aligned correlation and p-value matrices.
+##' @param cor_matrix square correlation matrix with dimnames.
+##' @param p_matrix square p-value matrix with identical dimnames.
+##' @param p.cutoff adjusted p cutoff for edges (default 0.05).
+##' @param cor.cutoff minimum |cor| for edges (default 0.6).
+##' @param cor.perfect exclude |cor| above this (default 0.9999).
+##' @param p.adjust.method p value adjustment (default "BH").
+##' @return A mana_network list: networkGraph (igraph), eig / eigColor / bet /
+##'   betColor, the `edges` table (ID1 / ID2 / cor / p) and the `topo` table
+##'   (ID / eig / bet).
+##' @examples
+##' cm <- stats::cor(mana_example()$profile[, 1:6])
+##' pm <- matrix(0.001, 6, 6, dimnames = dimnames(cm))
+##' build.network(cm, pm, cor.cutoff = 0.1)
 build.network <- function(cor_matrix,
                           p_matrix,
                           p.cutoff = 0.05,
@@ -488,12 +873,31 @@ build.network <- function(cor_matrix,
   result["bet"] <- list(bet)
   result["betColor"] <- list(betColor)
 
-  return(result)
+  topo <- data.frame(
+    ID = names(eig),
+    eig = as.numeric(eig),
+    bet = as.numeric(bet[names(eig)]),
+    stringsAsFactors = FALSE
+  )
+
+  return(mana_network(result, edges = cor_p_table, topo = topo,
+                      call = match.call()))
 }
 
 ##dataset.subset: keep the samples where factor %in% subset, in every table
 ##Usage: dataset.subset(dataset, factor, subset)
-##`dataset` is a named (possibly nested) list of profile/factor tables.
+##`dataset` is a named (possibly nested) list of tables (see as_dataset).
+##  Plain lists in, plain lists out; mana_dataset in, mana_dataset out (D8).
+##' Keep the samples where `factor` is in `subset`, in every table of the
+##' dataset (rows = samples).
+##' @param dataset named (possibly nested) list of tables; see as_dataset.
+##' @param factor grouping factor, one value per sample.
+##' @param subset group names to keep (levels of `factor`).
+##' @return The filtered dataset: a plain list for plain lists, a mana_dataset
+##'   for mana_datasets.
+##' @examples
+##' ex <- mana_example()
+##' dataset.subset(list(profile = ex$profile), ex$factor, "Case")
 dataset.subset <- function (dataset, factor, subset) {
   if (!is.list(dataset) || is.null(names(dataset)) || any(names(dataset) == "")) {
     stop("dataset must be a named (possibly nested) list of tables", call. = FALSE)
@@ -501,15 +905,14 @@ dataset.subset <- function (dataset, factor, subset) {
   check.factor(factor)
   keep <- factor %in% subset
 
-  result <- list()
-
-  for (i in names(dataset)) {
-    if (is.list(dataset[[i]]) && !is.data.frame(dataset[[i]])) {
-      result[[i]] <- lapply(dataset[[i]], row.subset, keep = keep)
-      names(result[[i]]) = names(dataset[[i]])
-    } else {
-      result[[i]] <- row.subset(dataset[[i]], keep = keep)
+  result <- dataset_rows(dataset, keep)
+  if (inherits(dataset, "mana_dataset")) {
+    f <- attr(dataset, "factor")
+    if (!is.null(f)) {
+      attr(result, "factor") <- f[keep]
     }
+    attr(result, "metadata") <- attr(dataset, "metadata")
+    class(result) <- c("mana_dataset", "list")
   }
 
   return(result)
@@ -517,6 +920,16 @@ dataset.subset <- function (dataset, factor, subset) {
 
 ##dataset.trim: drop the samples whose factor is NA, in every table
 ##Usage: dataset.trim(dataset, factor)
+##`dataset` is a named (possibly nested) list of tables (see as_dataset).
+##  Plain lists in, plain lists out; mana_dataset in, mana_dataset out (D8).
+##' Drop the samples whose `factor` is NA, in every table of the dataset.
+##' @param dataset named (possibly nested) list of tables; see as_dataset.
+##' @param factor grouping factor, one value per sample.
+##' @return The filtered dataset: a plain list for plain lists, a mana_dataset
+##'   for mana_datasets.
+##' @examples
+##' ex <- mana_example()
+##' dataset.trim(list(profile = ex$profile), ex$factor)
 dataset.trim <- function (dataset, factor) {
   if (!is.list(dataset) || is.null(names(dataset)) || any(names(dataset) == "")) {
     stop("dataset must be a named (possibly nested) list of tables", call. = FALSE)
@@ -524,15 +937,14 @@ dataset.trim <- function (dataset, factor) {
   check.factor(factor)
   keep <- !is.na(factor)
 
-  result <- list()
-
-  for (i in names(dataset)) {
-    if (is.list(dataset[[i]]) && !is.data.frame(dataset[[i]])) {
-      result[[i]] <- lapply(dataset[[i]], row.subset, keep = keep)
-      names(result[[i]]) = names(dataset[[i]])
-    } else {
-      result[[i]] <- row.subset(dataset[[i]], keep = keep)
+  result <- dataset_rows(dataset, keep)
+  if (inherits(dataset, "mana_dataset")) {
+    f <- attr(dataset, "factor")
+    if (!is.null(f)) {
+      attr(result, "factor") <- f[keep]
     }
+    attr(result, "metadata") <- attr(dataset, "metadata")
+    class(result) <- c("mana_dataset", "list")
   }
 
   return(result)
@@ -547,6 +959,17 @@ dataset.trim <- function (dataset, factor) {
 ##  two.way.test(method = "perm")); without `factor` the overall prevalence
 ##  decides. This helper is the documented precondition for the feature-wise
 ##  tests - nothing is filtered silently inside the test functions (B10).
+##' Drop features below a prevalence threshold - the documented precondition
+##' step for the feature-wise tests (nothing is filtered silently there).
+##' @param df profile table (rows = samples, columns = features).
+##' @param factor optional grouping factor: a feature is kept only when every
+##'   group reaches `min_prevalence`; NULL decides on the overall prevalence.
+##' @param min_prevalence minimum prevalence to keep (default 0.1).
+##' @param min_abund value above which a sample counts as present (default 0).
+##' @return The filtered profile table (same rows, kept columns).
+##' @examples
+##' ex <- mana_example()
+##' feature.filter(ex$profile, ex$factor)
 feature.filter <- function(df, factor = NULL, min_prevalence = 0.1, min_abund = 0) {
   check.profile(df)
   if (!is.numeric(min_prevalence) || length(min_prevalence) != 1 ||
@@ -582,6 +1005,22 @@ feature.filter <- function(df, factor = NULL, min_prevalence = 0.1, min_abund = 
 ##Usage: metric.individual(df, grouping, value, factor, method = "wilcox",
 ##                        paired = FALSE, ...)
 ##Returns list(test, plot); `value` names the metric column of df.
+##' Two-group test of one metric within each level of `grouping`.
+##' @param df table of metrics (rows = samples).
+##' @param grouping grouping factor whose levels define the subsets.
+##' @param value name of the metric column to test.
+##' @param factor two-group factor, one value per sample.
+##' @param method "wilcox" (default) or "t".
+##' @param paired paired test (default FALSE).
+##' @param pal palette for the boxes (default "Dark2").
+##' @param lab.x optional x axis label.
+##' @param lab.legend optional legend label.
+##' @return list(test, plot) of class mana_test: `test` a named list of htest
+##'   objects (one per level of `grouping`), `plot` the ggplot.
+##' @examples
+##' ex <- mana_example()
+##' metric.individual(ex$profile, base::factor(rep(c("X", "Y"), 12)),
+##'                   "F1", ex$factor)
 metric.individual <-
   function(df,
            grouping,
@@ -669,7 +1108,7 @@ metric.individual <-
       )
     )
 
-    return(result)
+    return(mana_test(result, method = paste0("metric.individual (", method, ")"), call = match.call()))
   }
 
 ##metric.overall: overall test of one metric between two (or more) groups
@@ -678,6 +1117,21 @@ metric.individual <-
 ##method = "kruskal" with paired = TRUE runs a Friedman test and then needs
 ##  `block` (subject IDs, one per row); without `block` it stops with advice.
 ##Returns list(test, plot).
+##' Overall test of one metric between two (or more) groups.
+##' @param df table of metrics (rows = samples).
+##' @param value name of the metric column to test.
+##' @param factor grouping factor, one value per sample.
+##' @param method "wilcox" (default), "t" or "kruskal".
+##' @param paired paired test (default FALSE); with method = "kruskal" and
+##'   paired = TRUE a Friedman test runs and needs `block`.
+##' @param pal palette for the boxes (default "Dark2").
+##' @param lab.x optional x axis label.
+##' @param lab.legend optional legend label.
+##' @param block subject IDs for the Friedman branch (one per sample).
+##' @return list(test, plot) of class mana_test.
+##' @examples
+##' ex <- mana_example()
+##' metric.overall(ex$profile, "F1", ex$factor)
 metric.overall <-
   function (df,
             value,
@@ -760,7 +1214,7 @@ metric.overall <-
     }
     result["plot"] <- list(plot)
 
-    return(result)
+    return(mana_test(result, method = paste0("metric.overall (", method, ")"), call = match.call()))
   }
 
 ##multi.adonis: pairwise PERMANOVA (adonis2) across the groups of `factors`
@@ -768,6 +1222,17 @@ metric.overall <-
 ##                   strata = NULL)
 ##`by = "terms"` reproduces the sequential sums of squares of the retired
 ##  vegan::adonis; `by = "margin"` gives marginal tests instead.
+##' Pairwise PERMANOVA (vegan::adonis2) across the groups of `factors`.
+##' @param x community/profile matrix or data.frame (rows = samples).
+##' @param factors grouping factor, one value per sample.
+##' @param sim.method distance passed to vegan::adonis2.
+##' @param p.adjust.m p value adjustment for the pairwise tests.
+##' @param by "terms" (default, sequential sums of squares) or "margin".
+##' @param strata optional blocking factor for restricted permutations.
+##' @return A mana_test data.frame: pairs / F.Model / R2 / p.value / p.adjusted.
+##' @examples
+##' ex <- mana_example()
+##' multi.adonis(ex$profile, ex$factor, "bray", "BH")
 multi.adonis <- function(x, factors, sim.method, p.adjust.m,
                          by = "terms", strata = NULL)
 {
@@ -802,13 +1267,26 @@ multi.adonis <- function(x, factors, sim.method, p.adjust.m,
   }
   p.adjusted <- stats::p.adjust(p.value, method = p.adjust.m)
   pairw.res <- data.frame(pairs, F.Model, R2, p.value, p.adjusted)
-  return(pairw.res)
+  return(mana_test(pairw.res, method = paste0("pairwise PERMANOVA (adonis2, by = ", by, ")"), p.adjust = p.adjust.m, call = match.call()))
 }
 
-##multi.co.adonis: pairwise PERMANOVA (adonis2) adjusted for `covariant`
-##Usage: multi.co.adonis(x, covariant, factors, sim.method, p.adjust.m,
-##                      by = "terms", strata = NULL)
-##The covariate enters the model first, the factor is read from its term row.
+##multi.co.adonis: pairwise PERMANOVA (adonis2) adjusted for covariates
+##' Pairwise PERMANOVA with the covariates entering the model first; the
+##' factor is read from its term row.
+##' @param x community/profile matrix or data.frame (rows = samples).
+##' @param covariant covariate data.frame/matrix (any number of columns), a
+##'   single vector (the v0.1.x form), or a character vector of names resolved
+##'   in the calling environment - the same self-contained forms as
+##'   ancova.test's `covar`.
+##' @param factors grouping factor, one value per sample.
+##' @param sim.method distance passed to vegan::adonis2.
+##' @param p.adjust.m p value adjustment for the pairwise tests.
+##' @param by "terms" (default, sequential sums of squares) or "margin".
+##' @param strata optional blocking factor for restricted permutations.
+##' @return A mana_test data.frame: pairs / F.Model / R2 / p.value / p.adjusted.
+##' @examples
+##' ex <- mana_example()
+##' multi.co.adonis(ex$profile, ex$covariates, ex$factor, "bray", "BH")
 multi.co.adonis <-
   function(x,
            covariant,
@@ -823,9 +1301,12 @@ multi.co.adonis <-
       stop("x must be a community/profile matrix or data.frame", call. = FALSE)
     }
     x <- as.matrix(x)
-    if (length(factors) != nrow(x) || length(covariant) != nrow(x)) {
-      stop("covariant and factors must have length nrow(x)", call. = FALSE)
+    if (length(factors) != nrow(x)) {
+      stop("factors must have length nrow(x)", call. = FALSE)
     }
+    cv <- resolve.covar(covariant, n = nrow(x), df = NULL, env = parent.frame())
+    cov_df <- cv$data
+    cov_names <- colnames(cov_df)
     if (!is.null(by)) {
       by <- match.arg(by, c("terms", "margin"))
     }
@@ -839,9 +1320,12 @@ multi.co.adonis <-
       g1 <- as.character(co[1, elem])
       g2 <- as.character(co[2, elem])
       sel <- as.character(factors) %in% c(g1, g2)
-      d <- data.frame(cov = covariant[sel],
-                      grp = droplevels(base::factor(factors[sel])))
-      ad <- vegan::adonis2(x[sel, ] ~ cov + grp, data = d, method = sim.method, by = by,
+      d <- data.frame(cov_df[sel, , drop = FALSE],
+                      grp = droplevels(base::factor(factors[sel])),
+                      check.names = FALSE)
+      fml <- stats::as.formula(paste("x[sel, ] ~",
+        paste(c(sprintf("`%s`", cov_names), "grp"), collapse = " + ")))
+      ad <- vegan::adonis2(fml, data = d, method = sim.method, by = by,
                            strata = if (is.null(strata)) NULL else strata[sel])
       pairs = c(pairs, paste(g1, 'vs', g2))
       F.Model = c(F.Model, ad["grp", "F"])
@@ -850,11 +1334,24 @@ multi.co.adonis <-
     }
     p.adjusted <- stats::p.adjust(p.value, method = p.adjust.m)
     pairw.res <- data.frame(pairs, F.Model, R2, p.value, p.adjusted)
-    return(pairw.res)
+    return(mana_test(pairw.res,
+                     method = paste0("covariate-adjusted PERMANOVA (adonis2, by = ",
+                                     by, ")"),
+                     p.adjust = p.adjust.m,
+                     call = match.call()))
   }
 
 ##multi.way.test: multi-group feature-wise test (Kruskal-Wallis)
 ##Usage: multi.way.test(df, factor, method = "kw", trim = TRUE)
+##' Feature-wise multi-group test (Kruskal-Wallis) with per-group means.
+##' @param df profile table (rows = samples, columns = features).
+##' @param factor grouping factor, one value per sample.
+##' @param method "kw" (Kruskal-Wallis, the only method so far).
+##' @param trim drop features without a p value (default TRUE).
+##' @return A mana_test data.frame: ID / p.value / Adj.p.value / group means.
+##' @examples
+##' ex <- mana_example()
+##' multi.way.test(ex$profile, ex$factor)
 multi.way.test <- function(df,
                            factor,
                            method = "kw",
@@ -899,12 +1396,27 @@ multi.way.test <- function(df,
   }
   result$Adj.p.value <- stats::p.adjust(result$p.value, method = "fdr")
 
-  return(result)
+  return(mana_test(result, method = paste0("multi.way.test (", method, ")"), p.adjust = "fdr", call = match.call()))
 }
 
 ##nmds.plot: NMDS ordination with confidence ellipses
 ##Usage: nmds.plot(df, color, shape, method = "bray", ...)
 ##Returns a ggplot object; `method` is the distance passed to metaMDS.
+##' NMDS ordination with confidence ellipses.
+##' @param df profile table (rows = samples, columns = features).
+##' @param color aesthetic: one value per sample.
+##' @param shape aesthetic: one value per sample.
+##' @param method distance passed to vegan::metaMDS (default "bray").
+##' @param shape_palette point shapes (default c(10, 15)).
+##' @param pal palette (default "Dark2").
+##' @param conf confidence level of the ellipses (default 0.95).
+##' @param alpha point transparency (default 0.8).
+##' @param lab.shape optional legend label for shape.
+##' @param lab.color optional legend label for color.
+##' @return A mana_ordination (a ggplot with `points` and `stress` attributes).
+##' @examples
+##' ex <- mana_example()
+##' nmds.plot(ex$profile, color = ex$factor, shape = ex$factor)
 nmds.plot <-
   function(df,
            color,
@@ -948,13 +1460,23 @@ nmds.plot <-
         shape = lab.shape,
         title = paste("Stress =", round(temp$stress, 4))
       )
-    return(result)
+    return(mana_ordination(result, points = mds, stress = temp$stress, method = paste0("metaMDS (", method, ")"), call = match.call()))
   }
 
 ##pathway.cov: fraction of each pathway's KO covered by ko_list
 ##Usage: pathway.cov(ko_list, pathway_list, ncore = ...)
 ##`pathway_list` is the pathway table of pathway.list.xlsx (map / ko_count / ko
 ##  / anno); the result follows its row order.
+##' Fraction of each pathway's KO covered by `ko_list`.
+##' @param ko_list character vector of KO identifiers.
+##' @param pathway_list data.frame with columns map / ko_count / ko (see
+##'   pathway.list.xlsx).
+##' @param ncore worker count (default: all cores but one).
+##' @return A numeric vector, one coverage value per pathway row (raw data,
+##'   not a test result - it feeds straight into z.score.rep).
+##' @examples
+##' ex <- mana_example()
+##' pathway.cov(ex$ko_list, ex$pathway_list, ncore = 1)
 pathway.cov <- function(ko_list, pathway_list, ncore = default.ncore()) {
   if (!is.character(ko_list)) {
     stop("ko_list must be a character vector of KO identifiers", call. = FALSE)
@@ -978,6 +1500,21 @@ pathway.cov <- function(ko_list, pathway_list, ncore = default.ncore()) {
 ##pcoa.plot: PCoA ordination with confidence ellipses
 ##Usage: pcoa.plot(df, color, shape, method = "bray", ...)
 ##Returns a ggplot object.
+##' PCoA ordination with confidence ellipses.
+##' @param df profile table (rows = samples, columns = features).
+##' @param color aesthetic: one value per sample.
+##' @param shape aesthetic: one value per sample.
+##' @param method distance passed to vegan::vegdist (default "bray").
+##' @param pal palette (default "Dark2").
+##' @param shape_palette point shapes (default c(10, 15)).
+##' @param conf confidence level of the ellipses (default 0.95).
+##' @param alpha point transparency (default 0.8).
+##' @param lab.shape optional legend label for shape.
+##' @param lab.color optional legend label for color.
+##' @return A mana_ordination (a ggplot with `points` and `eig` attributes).
+##' @examples
+##' ex <- mana_example()
+##' pcoa.plot(ex$profile, color = ex$factor, shape = ex$factor)
 pcoa.plot <-
   function(df,
            color,
@@ -1028,7 +1565,7 @@ pcoa.plot <-
         shape = lab.shape
       )
 
-    return(result)
+    return(mana_ordination(result, points = pco, eig = pco_list$eig, method = paste0("PCoA (", method, ")"), call = match.call()))
   }
 
 ##two.way.test: two-group feature-wise test with FDR and log2 fold change
@@ -1038,6 +1575,20 @@ pcoa.plot <-
 ####ATTENTION: the permutation test (method = "perm") ignores variables with a
 ##  prevalence of zeros above 0.9 in either group; such skips are counted in a
 ##  warning. `alt` is honoured by all three methods.
+##' Two-group feature-wise test with FDR and log2 fold change.
+##' @param df profile table (rows = samples, columns = features).
+##' @param factor two-group factor, one value per sample.
+##' @param method "wilcox" (default), "t" or "perm" (permutation, needs perm).
+##' @param alt "two.sided" (default), "less" or "greater".
+##' @param paired paired test (default FALSE).
+##' @param trim drop features without a p value (default TRUE).
+##' @param ncore worker count for method = "perm".
+##' @return A mana_test data.frame: ID / p.value / Adj.p.value / log2 fold
+##'   change. Sparse features (prevalence below 0.1 in a group) are warned
+##'   about, never filtered silently - see feature.filter().
+##' @examples
+##' ex <- mana_example()
+##' two.way.test(ex$profile, ex$factor)
 two.way.test <- function(df,
                          factor,
                          method = "wilcox",
@@ -1168,7 +1719,7 @@ two.way.test <- function(df,
   }
   result$Adj.p.value <- stats::p.adjust(result$p.value, method = "fdr")
 
-  return(result)
+  return(mana_test(result, method = paste0("two-group ", method, " test"), p.adjust = "fdr", call = match.call()))
 }
 
 ##unique.find: features present only in one group, with mean and prevalence
@@ -1176,6 +1727,14 @@ two.way.test <- function(df,
 ##`subset` names the target group; a feature is unique when it is zero in all
 ##  other samples. Prevalence is the fraction of target samples with a value
 ##  above zero (1 when the target group has no zeros at all).
+##' Features present in only one group, with mean and prevalence.
+##' @param df profile table (rows = samples, columns = features).
+##' @param factor grouping factor, one value per sample.
+##' @param subset name of the target group (one level of `factor`).
+##' @return A mana_test data.frame: ID / Mean / Prevalence.
+##' @examples
+##' ex <- mana_example()
+##' unique.find(ex$profile, ex$factor, "Case")
 unique.find <- function(df, factor, subset) {
   check.profile(df)
   check.factor(factor, nrow(df))
@@ -1202,7 +1761,7 @@ unique.find <- function(df, factor, subset) {
     }
   }
 
-  return(result)
+  return(mana_test(result, method = "unique.find (group-unique features)", call = match.call()))
 }
 
 ##z.score.rep: pathway-level Z-score enrichment of one-sided permutation tests
@@ -1211,6 +1770,21 @@ unique.find <- function(df, factor, subset) {
 ##`pathway_list` is the pathway table of pathway.list.xlsx (map / ko_count / ko
 ##  / anno). The zero model is reproducible through `seed`; results carry both
 ##  raw and FDR-adjusted p values derived from the adjusted Z scores.
+##' Pathway-level Z-score enrichment of one-sided permutation tests.
+##' @param df profile table (rows = samples, columns = features).
+##' @param factor grouping factor, one value per sample.
+##' @param pathway_list data.frame with columns map / ko_count / ko.
+##' @param cutoff Z cutoff for keeping rows (default 0.95).
+##' @param cov coverage threshold (default 0.5).
+##' @param n.perm permutations per pathway (default 1000).
+##' @param seed master seed; one derived seed per pathway (reproducible in
+##'   parallel).
+##' @param ncore worker count (default: all cores but one).
+##' @return A mana_test data.frame of the kept pathways, with p.value /
+##'   Adj.p.value columns appended.
+##' @examples
+##' ex <- mana_example()
+##' z.score.rep(ex$profile, ex$factor, ex$pathway_list, n.perm = 50, ncore = 1)
 z.score.rep <- function(df, factor, pathway_list, cutoff = 0.95, cov = 0.5,
                         n.perm = 1000, seed = 125, ncore = default.ncore()) {
   check.profile(df)
@@ -1274,5 +1848,5 @@ z.score.rep <- function(df, factor, pathway_list, cutoff = 0.95, cov = 0.5,
     abs(result$z.score.adj) > stats::qnorm(1 - (1 - cutoff) / 2)
   result <- result[keep, , drop = FALSE]
 
-  return(result)
+  return(mana_test(result, method = "pathway Z-score enrichment (permutation)", p.adjust = "fdr", call = match.call()))
 }
