@@ -101,6 +101,48 @@ log2.fold.change <- function(df, factor) {
   out
 }
 
+two.group.test <- function(value, factor, method = c("wilcox", "t"),
+                           paired = FALSE, var.equal = FALSE,
+                           alternative = "two.sided") {
+  ##Two-group t/wilcox test of `value` split by the two levels of `factor`.
+  ####ATTENTION: the formula methods of stats::t.test/wilcox.test reject the
+  ##  `paired` argument since R 4.4.0 ("cannot use 'paired' in formula method",
+  ##  PR#14359; passing paired = FALSE fails too). The two groups are therefore
+  ##  always tested through the default (vector) interface, which behaves the
+  ##  same on every R version. A paired test matches the groups in row order:
+  ##  the i-th row of levels(factor)[1] with the i-th row of levels(factor)[2],
+  ##  the pairing the formula interface used before R 4.4.0.
+  ##Rows with NA in `value` or `factor` are dropped first (the formula
+  ##  interface dropped them too), so pairs never fall out of alignment.
+  method <- match.arg(method)
+  if (length(value) != length(factor)) {
+    stop("value and factor must have the same length", call. = FALSE)
+  }
+  if (!is.factor(factor)) {
+    stop("factor must be a factor or ordered factor", call. = FALSE)
+  }
+  keep <- !is.na(value) & !is.na(factor)
+  f <- droplevels(factor[keep])
+  if (nlevels(f) != 2) {
+    stop("grouping factor must have exactly 2 levels, got ", nlevels(f),
+         call. = FALSE)
+  }
+  groups <- split(value[keep], f)
+  x <- groups[[1L]]
+  y <- groups[[2L]]
+  if (paired && length(x) != length(y)) {
+    stop("paired = TRUE needs the same number of rows in both groups (pairing ",
+         "follows row order within each group), got ", length(x), " vs ",
+         length(y), call. = FALSE)
+  }
+  if (method == "t") {
+    stats::t.test(x, y, paired = paired, var.equal = var.equal,
+                  alternative = alternative)
+  } else {
+    stats::wilcox.test(x, y, paired = paired, alternative = alternative)
+  }
+}
+
 group.prevalence <- function(x, factor, min_abund = 0) {
   ##Fraction of samples with a value above `min_abund`, per factor level
   vapply(levels(factor), function(lv) {
@@ -290,7 +332,10 @@ mana_network <- function(x, edges = NULL, topo = NULL, call = NULL) {
 }
 
 print.mana_test <- function(x, ...) {
-  ##Method summary first, then the result (tables truncated to 10 rows)
+  ##Method summary first, then the result (tables truncated to 10 rows);
+  ##  bundles also draw their plot component - before D8 a bare call drew
+  ##  the plot because printing the result list printed every element
+  ##  (ggplots included), and that behaviour is kept on purpose.
   cat("MAna test: ", attr(x, "method"), "\n", sep = "")
   if (!is.null(attr(x, "p.adjust"))) {
     cat("p adjust: ", attr(x, "p.adjust"), "\n", sep = "")
@@ -305,6 +350,9 @@ print.mana_test <- function(x, ...) {
     }
   } else if (!is.null(x$test)) {
     print(x$test)
+  }
+  if (!is.null(x$plot)) {
+    print(x$plot)
   }
   invisible(x)
 }
@@ -365,6 +413,15 @@ as.data.frame.mana_test <- function(x, row.names = NULL, optional = FALSE, ...) 
 plot.mana_ordination <- function(x, ...) {
   ##plot() shows the ordination; the object itself stays a ggplot (D8)
   print(x)
+  invisible(x)
+}
+
+plot.mana_test <- function(x, ...) {
+  ##plot() draws the plot component of a bundle (D8)
+  if (is.null(x$plot)) {
+    stop("this mana_test has no plot component", call. = FALSE)
+  }
+  print(x$plot)
   invisible(x)
 }
 
@@ -1011,7 +1068,8 @@ feature.filter <- function(df, factor = NULL, min_prevalence = 0.1, min_abund = 
 ##' @param value name of the metric column to test.
 ##' @param factor two-group factor, one value per sample.
 ##' @param method "wilcox" (default) or "t".
-##' @param paired paired test (default FALSE).
+##' @param paired paired test (default FALSE); the two groups are paired in
+##'   row order (the i-th row of each level).
 ##' @param pal palette for the boxes (default "Dark2").
 ##' @param lab.x optional x axis label.
 ##' @param lab.legend optional legend label.
@@ -1051,25 +1109,22 @@ metric.individual <-
     ##Perform statistical tests
     if (method == "t") {
       result$test <- lapply(groups, function(i) {
-        if (stats::var.test(df[[value]] ~ factor, subset = grouping == i)$p.value > 0.05) {
-          stats::t.test(
-            df[[value]] ~ factor,
-            subset = grouping == i,
-            paired = paired,
-            var.equal = TRUE
-          )
+        sel <- grouping == i
+        f <- droplevels(factor[sel])
+        if (stats::var.test(df[[value]][sel] ~ f)$p.value > 0.05) {
+          two.group.test(df[[value]][sel], factor[sel], method = "t",
+                         paired = paired, var.equal = TRUE)
         } else {
-          stats::t.test(df[[value]] ~ factor,
-                        subset = grouping == i,
-                        paired = paired)
+          two.group.test(df[[value]][sel], factor[sel], method = "t",
+                         paired = paired)
         }
       })
       names(result$test) <- groups
     } else if (method == "wilcox") {
       result$test <- lapply(groups, function(i) {
-        stats::wilcox.test(df[[value]] ~ factor,
-                           subset = grouping == i,
-                           paired = paired)
+        sel <- grouping == i
+        two.group.test(df[[value]][sel], factor[sel], method = "wilcox",
+                       paired = paired)
       })
       names(result$test) <- groups
     }
@@ -1122,7 +1177,8 @@ metric.individual <-
 ##' @param value name of the metric column to test.
 ##' @param factor grouping factor, one value per sample.
 ##' @param method "wilcox" (default), "t" or "kruskal".
-##' @param paired paired test (default FALSE); with method = "kruskal" and
+##' @param paired paired test (default FALSE); the two groups are paired in
+##'   row order (the i-th row of each level). With method = "kruskal" and
 ##'   paired = TRUE a Friedman test runs and needs `block`.
 ##' @param pal palette for the boxes (default "Dark2").
 ##' @param lab.x optional x axis label.
@@ -1159,18 +1215,17 @@ metric.overall <-
     if (method == "t") {
       if (stats::var.test(df[[value]] ~ factor)$p.value > 0.05) {
         result["test"] <-
-          list(stats::t.test(df[[value]] ~ factor,
-                             var.equal = TRUE,
-                             paired = paired))
+          list(two.group.test(df[[value]], factor, method = "t",
+                              paired = paired, var.equal = TRUE))
       } else {
         result["test"] <-
-          list(stats::t.test(df[[value]] ~ factor,
-                             paired = paired))
+          list(two.group.test(df[[value]], factor, method = "t",
+                              paired = paired))
       }
     } else if (method == "wilcox") {
       result["test"] <-
-        list(stats::wilcox.test(df[[value]] ~ factor,
-                                paired = paired))
+        list(two.group.test(df[[value]], factor, method = "wilcox",
+                            paired = paired))
     } else if (method == "kruskal") {
       if (paired) {
         if (is.null(block)) {
@@ -1580,7 +1635,8 @@ pcoa.plot <-
 ##' @param factor two-group factor, one value per sample.
 ##' @param method "wilcox" (default), "t" or "perm" (permutation, needs perm).
 ##' @param alt "two.sided" (default), "less" or "greater".
-##' @param paired paired test (default FALSE).
+##' @param paired paired test (default FALSE); the two groups are paired in
+##'   row order (the i-th row of each level).
 ##' @param trim drop features without a p value (default TRUE).
 ##' @param ncore worker count for method = "perm".
 ##' @return A mana_test data.frame: ID / p.value / Adj.p.value / log2 fold
@@ -1684,12 +1740,12 @@ two.way.test <- function(df,
         next()
       }
       if (stats::var.test(df[[i]] ~ factor)$p.value > 0.05) {
-        temp <- stats::t.test(df[[i]] ~ factor,
-                              var.equal = TRUE, paired = paired, alternative = alt)
+        temp <- two.group.test(df[[i]], factor, method = "t", paired = paired,
+                               var.equal = TRUE, alternative = alt)
         result$p.value[i] <- temp$p.value
       } else {
-        temp <- stats::t.test(df[[i]] ~ factor,
-                              paired = paired, alternative = alt)
+        temp <- two.group.test(df[[i]], factor, method = "t", paired = paired,
+                               alternative = alt)
         result$p.value[i] <- temp$p.value
       }
     }
@@ -1700,7 +1756,8 @@ two.way.test <- function(df,
         next()
       }
       temp <-
-        stats::wilcox.test(df[[i]] ~ factor, paired = paired, alternative = alt)
+        two.group.test(df[[i]], factor, method = "wilcox", paired = paired,
+                       alternative = alt)
       result$p.value[i] <- temp$p.value
     }
   }

@@ -129,7 +129,8 @@ test_that("all-zero features and trim leave a trace instead of failing (F5)", {
 
 test_that("two.way.test wilcox matches a manual test (B2)", {
   res <- two.way.test(prof, grp)
-  manual <- stats::wilcox.test(prof[[3]] ~ grp, paired = FALSE,
+  manual <- stats::wilcox.test(prof[[3]][grp == "A"], prof[[3]][grp == "B"],
+                               paired = FALSE,
                                alternative = "two.sided")$p.value
   expect_equal(res$p.value[res$ID == "F3"], manual)
   expect_identical(colnames(res), c("ID", "p.value", "Adj.p.value", "Fold.change.A/B"))
@@ -139,8 +140,20 @@ test_that("two.way.test wilcox matches a manual test (B2)", {
 
 test_that("two.way.test t branch honours `alt` and `paired`", {
   res <- two.way.test(prof, grp, method = "t", alt = "less")
-  manual <- stats::t.test(prof[[1]] ~ grp, paired = FALSE, alternative = "less")$p.value
+  manual <- stats::t.test(prof[[1]][grp == "A"], prof[[1]][grp == "B"],
+                          paired = FALSE, alternative = "less")$p.value
   expect_equal(res$p.value[res$ID == "F1"], manual)
+})
+
+test_that("two.way.test paired wilcox/t match manual paired tests", {
+  res <- two.way.test(prof, grp, method = "wilcox", paired = TRUE)
+  manual <- stats::wilcox.test(prof[[3]][grp == "A"], prof[[3]][grp == "B"],
+                               paired = TRUE)$p.value
+  expect_equal(res$p.value[res$ID == "F3"], manual)
+  res_t <- two.way.test(prof, grp, method = "t", paired = TRUE, alt = "less")
+  manual_t <- stats::t.test(prof[[1]][grp == "A"], prof[[1]][grp == "B"],
+                            paired = TRUE, alternative = "less")$p.value
+  expect_equal(res_t$p.value[res_t$ID == "F1"], manual_t)
 })
 
 test_that("fold change handles zero means explicitly (B4)", {
@@ -227,7 +240,7 @@ test_that("metric.overall runs method = 'kruskal' (A4)", {
   manual <- stats::kruskal.test(prof$F1 ~ grp)$p.value
   expect_equal(res$test$p.value, manual)
   expect_true(inherits(res$plot, "ggplot"))
-  expect_true(is.list(ggplot2::ggplot_build(res$plot)))
+  expect_true(inherits(ggplot2::ggplot_build(res$plot), "ggplot_built"))
 })
 
 test_that("metric.overall paired kruskal needs a block and runs Friedman (A4)", {
@@ -242,7 +255,7 @@ test_that("metric.overall runs method = 'wilcox' with annotation (P4)", {
   res <- metric.overall(prof, "F2", grp)
   manual <- stats::wilcox.test(prof$F2 ~ grp)$p.value
   expect_equal(res$test$p.value, manual)
-  expect_true(is.list(ggplot2::ggplot_build(res$plot)))
+  expect_true(inherits(ggplot2::ggplot_build(res$plot), "ggplot_built"))
 })
 
 test_that("metric.individual returns per-group tests and a plot (P4)", {
@@ -252,36 +265,99 @@ test_that("metric.individual returns per-group tests and a plot (P4)", {
   manual <- stats::wilcox.test(prof$F1 ~ grp, subset = grouping == "X")$p.value
   expect_equal(res$test$X$p.value, manual)
   expect_true(inherits(res$plot, "ggplot"))
-  expect_true(is.list(ggplot2::ggplot_build(res$plot)))
+  expect_true(inherits(ggplot2::ggplot_build(res$plot), "ggplot_built"))
+})
+
+test_that("metric.overall paired wilcox/t match manual paired tests", {
+  res <- metric.overall(prof, "F1", grp, method = "wilcox", paired = TRUE)
+  manual <- stats::wilcox.test(prof$F1[grp == "A"], prof$F1[grp == "B"],
+                              paired = TRUE)$p.value
+  expect_equal(res$test$p.value, manual)
+  expect_true(inherits(res$test, "htest"))
+  res_t <- metric.overall(prof, "F1", grp, method = "t", paired = TRUE)
+  manual_t <- stats::t.test(prof$F1[grp == "A"], prof$F1[grp == "B"],
+                            paired = TRUE)$p.value
+  expect_equal(res_t$test$p.value, manual_t)
+})
+
+test_that("metric.individual paired tests match manual paired tests", {
+  grouping <- base::factor(rep(c("X", "Y"), times = 6))
+  res <- metric.individual(prof, grouping, "F1", grp, paired = TRUE)
+  manual <- stats::wilcox.test(prof$F1[grouping == "X" & grp == "A"],
+                               prof$F1[grouping == "X" & grp == "B"],
+                               paired = TRUE)$p.value
+  expect_equal(res$test$X$p.value, manual)
+  res_t <- metric.individual(prof, grouping, "F1", grp, method = "t", paired = TRUE)
+  manual_t <- stats::t.test(prof$F1[grouping == "Y" & grp == "A"],
+                            prof$F1[grouping == "Y" & grp == "B"],
+                            paired = TRUE)$p.value
+  expect_equal(res_t$test$Y$p.value, manual_t)
+})
+
+test_that("two.group.test pairs in row order and guards mismatched groups", {
+  ##pairing follows row order within each level (the pre-R-4.4 formula result)
+  v <- c(1, 3, 2, 5, 4, 6, 2, 4, 3, 6, 5, 7)
+  g <- grp
+  ht <- two.group.test(v, g, method = "wilcox", paired = TRUE)
+  expect_equal(ht$p.value,
+               stats::wilcox.test(v[g == "A"], v[g == "B"], paired = TRUE)$p.value)
+  ##unequal group sizes cannot be paired and fail with an explicit message
+  expect_error(two.group.test(v[1:10], g[1:10], method = "wilcox", paired = TRUE),
+               "same number of rows")
+  ##unpaired still works for unequal sizes
+  expect_true(is.numeric(two.group.test(v[1:10], g[1:10], method = "wilcox")$p.value))
+  ##rows with NA are dropped before pairing (no silent misalignment)
+  v2 <- v
+  v2[6] <- NA
+  expect_error(two.group.test(v2, g, method = "wilcox", paired = TRUE),
+               "same number of rows")
+  expect_equal(two.group.test(v2, g, method = "wilcox")$p.value,
+               stats::wilcox.test(v2[g == "A"], v2[g == "B"], paired = FALSE)$p.value)
 })
 
 ##---- beta diversity / ordination -----------------------------------------
 
-test_that("b.diver returns test + plot for two groups (P4)", {
+test_that("b.diver defaults to betadisper + permutest (B6)", {
+  set.seed(1)
   res <- b.diver(prof, grp)
-  expect_true(inherits(res$test, "htest"))
+  expect_true(inherits(res$test, "permutest.betadisper"))
   expect_true(inherits(res$plot, "ggplot"))
-  expect_true(is.list(ggplot2::ggplot_build(res$plot)))
+  expect_true(inherits(ggplot2::ggplot_build(res$plot), "ggplot_built"))
+  expect_true(is.numeric(res$test$tab["Groups", "Pr(>F)"]))
 })
 
-test_that("b.diver returns test + plot for three groups", {
+test_that("b.diver runs betadisper for three groups too (B6)", {
   res <- b.diver(prof, grp3)
+  expect_true(inherits(res$test, "permutest.betadisper"))
+  expect_true(inherits(ggplot2::ggplot_build(res$plot), "ggplot_built"))
+})
+
+test_that("b.diver(test = 'pairwise') keeps the v0.1.x behaviour (B6)", {
+  res <- b.diver(prof, grp, test = "pairwise")
   expect_true(inherits(res$test, "htest"))
-  expect_true(is.list(ggplot2::ggplot_build(res$plot)))
+  d1 <- as.numeric(vegan::vegdist(prof[1:6, ]))
+  d2 <- as.numeric(vegan::vegdist(prof[7:12, ]))
+  manual <- stats::wilcox.test(c(d1, d2) ~
+    base::factor(rep(c("A", "B"), c(15, 15))))$p.value
+  expect_equal(res$test$p.value, manual)
+  expect_true(inherits(ggplot2::ggplot_build(res$plot), "ggplot_built"))
+  res3 <- b.diver(prof, grp3, test = "pairwise")
+  expect_true(inherits(res3$test, "htest"))
+  expect_error(b.diver(prof, grp, test = "dispersion"), "should be one of")
 })
 
 test_that("nmds.plot runs and builds; method reaches metaMDS (A2/B7)", {
   p <- nmds.plot(prof, color = grp3, shape = grp3, shape_palette = c(10, 15, 17))
   expect_true(inherits(p, "ggplot"))
   expect_match(p$labels$title, "Stress")
-  expect_true(is.list(ggplot2::ggplot_build(p)))
+  expect_true(inherits(ggplot2::ggplot_build(p), "ggplot_built"))
 })
 
 test_that("pcoa.plot runs and builds (C2)", {
   p <- pcoa.plot(prof, color = grp3, shape = grp3, shape_palette = c(10, 15, 17))
   expect_match(p$labels$x, "PCo1")
   expect_match(p$labels$y, "PCo2")
-  expect_true(is.list(ggplot2::ggplot_build(p)))
+  expect_true(inherits(ggplot2::ggplot_build(p), "ggplot_built"))
 })
 
 ##---- network -------------------------------------------------------------
@@ -388,6 +464,20 @@ test_that("multi.co.adonis runs with a covariate first (B3)", {
   expect_true(all(res$p.value >= 0 & res$p.value <= 1))
 })
 
+test_that("multi.co.adonis accepts multiple covariates as a data.frame (D8)", {
+  cov_df <- data.frame(depth = stats::rnorm(12), pH = stats::runif(12, 5, 8))
+  set.seed(7)
+  res <- multi.co.adonis(prof, cov_df, grp, "bray", "BH")
+  set.seed(7)
+  d <- data.frame(cov_df, grp = grp)
+  ad <- vegan::adonis2(prof ~ depth + pH + grp, data = d, method = "bray", by = "terms")
+  expect_identical(nrow(res), 1L)
+  expect_equal(res$p.value[1], unname(ad["grp", "Pr(>F)"]))
+  expect_equal(res$F.Model[1], unname(ad["grp", "F"]))
+  expect_error(multi.co.adonis(prof, data.frame(a = 1:3), grp, "bray", "BH"),
+               "row")
+})
+
 ##---- pathway analysis ----------------------------------------------------
 
 test_that("pathway.cov uses its pathway_list argument (A3)", {
@@ -427,6 +517,122 @@ test_that("z.score.rep is reproducible and reports p values (B5)", {
 })
 
 ##---- static guards against the "silent tolerance" traps -------------------
+
+##---- return classes (D8) and example data (D9) ----------------------------
+
+test_that("tidy test tables gain the mana_test class with metadata (D8)", {
+  res <- two.way.test(prof, grp)
+  expect_true(inherits(res, "mana_test"))
+  expect_true(is.data.frame(res))
+  expect_true(!is.null(attr(res, "method")))
+  expect_true(is.numeric(res$Adj.p.value))
+  plain <- as.data.frame(res)
+  expect_false(inherits(plain, "mana_test"))
+  expect_identical(colnames(plain), colnames(res))
+})
+
+test_that("test + plot bundles keep $test/$plot and gain the class (D8)", {
+  res <- metric.overall(prof, "F1", grp)
+  expect_true(inherits(res, "mana_test"))
+  expect_true(all(c("test", "plot") %in% names(res)))
+  expect_true(inherits(res$test, "htest"))
+  tidy <- as.data.frame(res)
+  expect_true(is.data.frame(tidy))
+  expect_true("p.value" %in% colnames(tidy))
+})
+
+test_that("print() summarises a mana_test without altering it (D8)", {
+  res <- two.way.test(prof, grp)
+  out <- utils::capture.output(invisible(print(res)))
+  expect_true(any(grepl("MAna", out)))
+})
+
+test_that("print()/plot() of a bundle draw the plot (v0.2.0 regression)", {
+  ##before D8 a bare call drew the plot (printing the result list printed
+  ##every element, ggplots included); the bundle print keeps that behaviour
+  res <- metric.overall(prof, "F1", grp)
+  f <- tempfile(fileext = ".png")
+  grDevices::png(f)
+  invisible(print(res))
+  grDevices::dev.off()
+  expect_true(file.exists(f) && file.size(f) > 0)
+  ##plot() draws the plot component too
+  f2 <- tempfile(fileext = ".png")
+  grDevices::png(f2)
+  invisible(plot(res))
+  grDevices::dev.off()
+  expect_true(file.exists(f2) && file.size(f2) > 0)
+  ##a table-shaped mana_test has no plot and says so
+  expect_error(plot(anova.test(prof, grp)), "no plot component")
+})
+
+test_that("ordinations stay ggplots and carry coordinates (D8)", {
+  p <- pcoa.plot(prof, color = grp3, shape = grp3, shape_palette = c(10, 15, 17))
+  expect_true(inherits(p, "mana_ordination") && inherits(p, "ggplot"))
+  pts <- attr(p, "points")
+  expect_true(is.data.frame(pts) && all(c("Dim1", "Dim2") %in% colnames(pts)))
+  p2 <- p + ggplot2::theme_bw()
+  expect_true(inherits(p2, "ggplot"))
+  expect_true(inherits(ggplot2::ggplot_build(p2), "ggplot_built"))
+})
+
+test_that("build.network returns a mana_network with an edge table (D8)", {
+  vars <- c("A", "B", "C")
+  cor_mat <- diag(3)
+  dimnames(cor_mat) <- list(vars, vars)
+  cor_mat["A", "B"] <- cor_mat["B", "A"] <- 0.8
+  p_mat <- matrix(1, 3, 3, dimnames = list(vars, vars))
+  p_mat["A", "B"] <- p_mat["B", "A"] <- 0.001
+  res <- build.network(cor_mat, p_mat)
+  expect_true(inherits(res, "mana_network"))
+  expect_true(is.data.frame(res$edges))
+  expect_identical(colnames(res$edges), c("ID1", "ID2", "cor", "p"))
+  expect_identical(nrow(res$edges), 1L)
+})
+
+test_that("as_dataset validates containers and [ subsets samples (D8)", {
+  ds <- as_dataset(list(prof = prof, map = data.frame(depth = 1:12)), grp)
+  expect_true(inherits(ds, "mana_dataset"))
+  expect_error(as_dataset(list(1, 2)), "named")
+  sub <- ds[1:6]
+  expect_identical(nrow(sub$prof), 6L)
+  expect_identical(nrow(sub$map), 6L)
+  ##old functions stay compatible: plain list in, plain list out
+  plain <- dataset.subset(list(prof = prof), grp, "A")
+  expect_false(inherits(plain, "mana_dataset"))
+  keep_ds <- dataset.subset(ds, grp, "A")
+  expect_true(inherits(keep_ds, "mana_dataset"))
+  expect_identical(nrow(keep_ds$prof), 6L)
+  trim_ds <- dataset.trim(ds, grp)
+  expect_true(inherits(trim_ds, "mana_dataset"))
+})
+
+test_that("mana_example returns a deterministic example dataset (D9)", {
+  ex1 <- mana_example()
+  ex2 <- mana_example()
+  expect_equal(ex1, ex2)
+  expect_true(is.data.frame(ex1$profile))
+  expect_true(length(ex1$factor) == nrow(ex1$profile))
+  expect_true(all(c("covariates", "ko_list", "pathway_list") %in% names(ex1)))
+})
+
+test_that("the documented example pipeline runs on mana_example (D9)", {
+  ex <- mana_example()
+  pr <- ex$profile
+  f <- ex$factor
+  expect_true(is.data.frame(anova.test(pr, f)))
+  expect_true(is.data.frame(two.way.test(pr, f)))
+  expect_true(is.data.frame(feature.filter(pr, f)))
+  expect_true(is.data.frame(unique.find(pr, f, levels(f)[1])))
+  expect_true(is.data.frame(ancova.test(pr, f, ex$covariates)))
+  expect_true(is.data.frame(multi.way.test(pr, f)))
+  expect_true(inherits(metric.overall(pr, colnames(pr)[1], f), "mana_test"))
+  expect_true(inherits(b.diver(pr, f), "mana_test"))
+  expect_true(inherits(nmds.plot(pr, color = f, shape = f), "ggplot"))
+  expect_true(inherits(pcoa.plot(pr, color = f, shape = f), "ggplot"))
+  expect_true(is.numeric(pathway.cov(ex$ko_list, ex$pathway_list, ncore = 1)))
+  expect_true(is.data.frame(multi.adonis(pr, f, "bray", "BH")))
+})
 
 test_that("func.R keeps clear of the silent-tolerance traps (B2/F1/F2/C1)", {
   ##testthat runs this file with tests/ as working directory; the shim runs it

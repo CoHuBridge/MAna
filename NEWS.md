@@ -1,5 +1,38 @@
 # MAna NEWS
 
+## MAna 0.2.1 (2026-12-20)
+
+Compatibility fixes for R >= 4.4.0 and for the v0.2.0 return classes.
+
+### Bug fixes
+
+* `metric.overall()`, `metric.individual()` and `two.way.test()` no longer
+  pass `paired` to the formula methods of `stats::t.test()` /
+  `stats::wilcox.test()`. Since R 4.4.0 those methods reject the argument
+  outright ("cannot use 'paired' in formula method", PR#14359 - even
+  `paired = FALSE` fails), so every t/wilcox call errored on current R.
+  The two groups are now split and tested through the default (vector)
+  interface on every R version, which reproduces the pre-4.4 formula
+  behaviour exactly.
+* Paired tests are explicit about their pairing rule: the i-th row of
+  `levels(factor)[1]` is matched with the i-th row of `levels(factor)[2]`
+  (the same row-order pairing the formula interface used before R 4.4.0).
+  Mismatched group sizes now stop with a clear message instead of the
+  generic "'x' and 'y' must have the same length".
+* New internal helper `two.group.test()` centralises the two-group
+  t/wilcox calls (complete-case rows, paired row-order matching). Test
+  defaults, p-values and return shapes are unchanged.
+* Tests: the plot-build assertions check
+  `inherits(ggplot_build(...), "ggplot_built")` instead of `is.list()`,
+  which is FALSE for the S7 return value of ggplot2 >= 4.0. The suite is
+  now green on R 4.5.x as well as R 4.3.x.
+* `print()` of a test+plot bundle (`metric.overall()`, `metric.individual()`,
+  `b.diver()`) draws the plot component again. The v0.2.0 class wrapper had
+  replaced the old bare-call behaviour (printing the result list printed
+  every element, ggplots included) with a text-only summary, so upgrading
+  users saw the statistics but no figure. `plot()` on a `mana_test` draws
+  the plot component; a table-shaped result stops with a clear message.
+
 ## MAna 0.2.0 (2026-12-20)
 
 Mid-term release: the betadisper default for `b.diver()`, unified return
