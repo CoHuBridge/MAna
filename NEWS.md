@@ -1,5 +1,62 @@
 # MAna NEWS
 
+## MAna 0.3.0 (2026-12-21)
+
+Engineering wrap-up release: the source tree is split into `R/` modules with a
+build script that regenerates the single-file `func.R`, the example dataset
+ships as `data/mana_example.rda` with its `data-raw/` generator, `subset()`
+gains an NSE method for tagged datasets, and a DESCRIPTION/NAMESPACE skeleton
+prepares the packaging stage. `source("func.R")` and every documented call are
+unchanged.
+
+### Layout and build
+
+* `func.R` is a generated file now: the code lives in ten `R/` modules
+  (utils, classes, example-data, dataset, features, test-stats,
+  beta-diversity, ordination, network, pathway) and
+  `Rscript tools/build_func.R` concatenates them under the distribution
+  header. Edit the modules and rebuild - `tests/test_regression.R` fails when
+  the committed `func.R` is out of sync with them. The split is verbatim: an
+  object-level comparison against v0.2.1 reports all 41 previous bindings
+  identical except the three listed under "Behaviour changes".
+* Package skeleton at the repository root: `DESCRIPTION` (0.3.0,
+  Authors@R = CoHuBridge, License = GPL-3) and `NAMESPACE` (exports, S3
+  methods, `importFrom` for the unqualified `stats`/`utils`/`grDevices`
+  calls), plus `LICENSE` (the GNU GPL v3 text) and `.Rbuildignore` keeping
+  `func.R`, `tools/`, `data-raw/`, `LICENSE` and `pathway.list.xlsx` out of
+  a future `R CMD build`.
+
+### New functions
+
+* `subset.mana_dataset()` - NSE sample filtering for tagged datasets:
+  `subset(ds, factor == "Case" & depth > 40, select = profile)`. `subset` is
+  an expression over the sample variables (the tagged factor, the
+  sample-level metadata entries and the columns of every table); `select`
+  keeps or drops dataset elements (tables) by name, `select = -x` drops
+  them. As in base::subset, samples where the expression is NA are dropped;
+  non-logical, wrong-length or unknown-name expressions stop with an
+  explicit message. This is an S3 method - `dataset.subset()` /
+  `dataset.trim()` remain the plain-list interface.
+* `data(mana_example)` - the synthetic example dataset as a data file,
+  written by `data-raw/mana_example.R` from the same deterministic generator
+  as `mana_example()` (identical output, caller's RNG state left untouched).
+
+### Behaviour changes
+
+* Sample-level metadata now travels with the rows. In `as_dataset()`,
+  `[.mana_dataset()`, `dataset.subset()` and `dataset.trim()`, metadata
+  entries with one value per sample (or one table row per sample) are subset
+  together with the tables; anything else travels unchanged. Before 0.3.0
+  the whole metadata list was copied as-is, which silently left e.g. 24
+  sample labels next to 6 rows - exactly the kind of quiet inconsistency the
+  project rules out. Vectors that are not one-per-sample are unaffected.
+
+### Tests
+
+* New blocks for the NSE subset, the metadata rule, `data/mana_example.rda`
+  and the build sync. The suite runs green on R 4.3.3 and R 4.5.3, through
+  both testthat (294 expectations) and the base-R shim (218 expectations).
+
 ## MAna 0.2.1 (2026-12-20)
 
 Compatibility fixes for R >= 4.4.0 and for the v0.2.0 return classes.

@@ -1,0 +1,20 @@
+Package: MAna
+Type: Package
+Title: Metagenomic Analyses and Visualization
+Version: 0.3.0
+Authors@R: person("CoHuBridge", email = "jimmyskywalk@msn.com",
+    role = c("aut", "cre"))
+Description: A compilation-free set of R functions for the statistical analysis
+    and visualization of typical metagenomic studies: feature-wise tests
+    (wilcox, t, permutation, ANOVA, ANCOVA), beta diversity and ordination,
+    co-occurrence networks, dataset handling and KEGG pathway enrichment.
+    The single-file distribution 'func.R' is generated from the R/ modules by
+    tools/build_func.R and keeps the source() workflow unchanged.
+License: GPL-3
+Encoding: UTF-8
+Depends: R (>= 3.5.0)
+Imports: stats, utils, grDevices
+Suggests: vegan, ggplot2, ggpubr, igraph, foreach, doParallel, perm, testthat,
+    roxygen2
+Config/mana/note: Version 0.3.0 package skeleton. roxygen2 takes over
+    NAMESPACE/Rd generation at the packaging stage (proposal batch 7/8).

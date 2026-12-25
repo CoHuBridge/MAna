@@ -59,19 +59,25 @@ R is forgiving in ways that hide bugs; the project has been bitten three times
 
 ## 3. Workflow
 
-1. Create a branch, make the change, run `Rscript tests/run_tests.R` from the
-   repository root (testthat if installed, base-R shim otherwise).
-2. Old function names and old default values must keep their behaviour. If a
+1. Create a branch, make the change in the modules under `R/` (never in
+   `func.R` - it is generated), and rebuild the distribution file with
+   `Rscript tools/build_func.R`. A new module joins the build by being added
+   to the `modules` vector of `tools/build_func.R`.
+2. Run `Rscript tests/run_tests.R` from the repository root (testthat if
+   installed, base-R shim otherwise) and commit the rebuilt `func.R` together
+   with the modules - one test block fails when the two are out of sync.
+3. Old function names and old default values must keep their behaviour. If a
    change cannot avoid altering behaviour, declare it in `NEWS.md` and say how
    to restore the old behaviour.
-3. Extend `tests/test_regression.R` for every bug fix and every new function;
+4. Extend `tests/test_regression.R` for every bug fix and every new function;
    add a one-line entry to `NEWS.md`.
-4. Keep the README table of functions current.
+5. Keep the README table of functions current.
 
 ## 4. Roadmap
 
-The medium-term plan is an S3 data container (`mana_dataset`) and unified
-return classes (`mana_test`, `mana_ordination`, `mana_network`), then roxygen2
-documentation, example data and R-package layout. Until then, `func.R` remains
-the single source of truth and the tests must pass for plain `source()`
-consumers.
+The medium-term plan (S3 container `mana_dataset`, unified return classes
+`mana_test` / `mana_ordination` / `mana_network`, roxygen2 documentation,
+example data) has landed; what remains is the packaging stage: roxygen2 takes
+over the NAMESPACE and the Rd files, then `R CMD check`, r-universe and CRAN
+with a frozen 1.0.0 API. `func.R` stays the single-file distribution for
+`source()` consumers throughout.

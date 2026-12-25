@@ -1,0 +1,50 @@
+##NAMESPACE - package skeleton (v0.3.0), hand-written
+##At the packaging stage (proposal batch 7/8) roxygen2 regenerates this file
+##  from @export/@importFrom tags in the R/ modules; until then keep it in
+##  step with the modules by hand.
+
+##data container and example data
+export(as_dataset)
+export(mana_example)
+
+##feature-wise tests
+export(ancova.test)
+export(anova.test)
+export(metric.individual)
+export(metric.overall)
+export(multi.way.test)
+export(two.way.test)
+
+##beta diversity, permanova and ordination
+export(b.diver)
+export(multi.adonis)
+export(multi.co.adonis)
+export(nmds.plot)
+export(pcoa.plot)
+
+##network
+export(build.network)
+
+##dataset and feature operations
+export(dataset.subset)
+export(dataset.trim)
+export(feature.filter)
+export(unique.find)
+
+##pathway analysis
+export(pathway.cov)
+export(z.score.rep)
+
+##S3 methods
+S3method("[", mana_dataset)
+S3method("[", mana_test)
+S3method(as.data.frame, mana_test)
+S3method(plot, mana_ordination)
+S3method(plot, mana_test)
+S3method(print, mana_test)
+S3method(subset, mana_dataset)
+
+##called without namespace qualification in the R/ modules
+importFrom(grDevices, palette)
+importFrom(stats, reformulate, sd)
+importFrom(utils, combn)

@@ -8,6 +8,8 @@ MAna is a package-like R script including frequently used in-house functions for
 
 MAna is compilation-free (up to now). You may simply download the file ***func.R*** and load the functions into your working enviroment by running `source("func.R")` command in R.
 
+***func.R*** is a generated file: the source tree keeps the same code in ten modules under ***R/*** (one per analysis layer), and ***tools/build_func.R*** concatenates them into func.R. If you clone the repository you may edit the modules and run `Rscript tools/build_func.R` to rebuild the distribution file; func.R stays the only file you need to source.
+
 However, you may still need to install libraries used by the function(s) you would like to use manually. They are checked at call time, so a missing one is reported together with the `install.packages()` line that fixes it:
 
 | Library | Used by |
@@ -44,7 +46,8 @@ When you have multiple profiles for the same set of samples, you may also combin
 | `nmds.plot`, `pcoa.plot` | ordination with confidence ellipses |
 | `build.network` | co-occurrence network from correlation and p-value matrices, with centrality colours |
 | `dataset.subset`, `dataset.trim` | sample filtering across all tables of a dataset |
-| `as_dataset`, `mana_example` | tagged dataset container (`ds[i]` subsets samples) and a synthetic example dataset |
+| `subset` (on a tagged dataset) | sample filtering with a sample-level expression, `subset(ds, factor == "Case" & depth > 40, select = profile)` |
+| `as_dataset`, `mana_example` | tagged dataset container (`ds[i]` and `subset()` filter samples) and a synthetic example dataset |
 | `mana_test`, `mana_ordination`, `mana_network` | return classes of the test / ordination / network results, with `print()`, `as.data.frame()` and `plot()` methods |
 | `feature.filter` | feature filtering by prevalence (the documented precondition step for the feature-wise tests) |
 | `unique.find` | features unique to one group, with mean and prevalence |
@@ -59,11 +62,18 @@ When you have multiple profiles for the same set of samples, you may also combin
 - **Skipped features** (all-zero columns, rare features in the permutation test, rows dropped by `trim = TRUE`) are counted in a warning instead of being dropped silently.
 - **Covariates** (`ancova.test`) are passed self-contained: a covariate data.frame/matrix (one row per sample, any number of columns) or a character vector of names resolved from the columns of `df` (consumed as covariates, excluded from testing) or from the calling environment (the legacy global vector form). No hidden global objects are required.
 - **Return classes** (since v0.2.0): test results carry the class `mana_test` (tidy table or `list(test, plot)` bundle), ordinations `mana_ordination` (still plain ggplots, with `points` / `eig` / `stress` attributes), networks `mana_network` (with `edges` / `topo` tables). Old access patterns - columns, `$test` / `$plot`, ggplot operations - are unchanged; `as.data.frame()` tidies any result and `attr(x, "method")` records the statistics used.
+- **Tagged datasets** (since v0.2.0, refined in v0.3.0): `as_dataset()` attaches `factor` and `metadata` to a named list of tables. `ds[i]` and `subset(ds, ...)` filter the samples across every table; metadata entries with one value (or one table row) per sample are filtered with them, everything else travels unchanged. `subset()` evaluates its expression over the sample variables - the tagged factor, the sample-level metadata entries and the columns of every table - and `select` keeps or drops the tables by name.
 - **Sparse features**: the feature-wise tests never filter silently. `feature.filter()` is the explicit precondition step, and `two.way.test(method = "t"/"wilcox")` warns about features with a prevalence below 0.1 in at least one group.
 - **Reproducibility**: `z.score.rep()` draws one seed per pathway from its `seed` argument, so parallel runs give identical results.
 - **Parallel work** (`pathway.cov`, `z.score.rep`, `two.way.test(method = "perm")`) uses `ncore` workers (default: all cores but one, override with `options(mc.cores = n)`), and restores the sequential foreach backend afterwards.
 - **`b.diver` caveat**: the default (`test = "betadisper"`) is a proper dispersion test. The legacy `test = "pairwise"` wilcox/kruskal on within-group pairwise distances is kept for continuity only: those distances share samples, so its p-values are anti-conservative (pseudoreplication).
 - **`multi.adonis`**: `by = "terms"` (default) reproduces the sequential sums of squares of the retired `vegan::adonis`; `by = "margin"` gives marginal tests. Requires vegan >= 2.5.
+
+## Example data
+
+`mana_example()` generates a small synthetic dataset (24 samples, 30 features, covariates, a KO list and a tiny pathway table) deterministically - the same seed gives the same data and the caller's random-number state is left untouched. The identical output is also stored as ***data/mana_example.rda*** (written by `data-raw/mana_example.R`) and loads with `data(mana_example)`.
+
+Mind the name: the dataset and the generator share the name `mana_example`, so once `data(mana_example)` has put the dataset into your workspace the function is shadowed there. In a session where the functions are already loaded you do not need `data()` at all - call `mana_example()` directly; if you did load the data, re-run `source("func.R")` (or call `MAna::mana_example()` in the packaged version) to get the function back.
 
 ## Testing
 
@@ -74,6 +84,8 @@ Rscript tests/run_tests.R
 ```
 
 The runner uses the ***testthat*** package when it is installed, and falls back to a minimal base-R expectation shim otherwise (set `MANA_NO_TESTTHAT = 1` to force the shim).
+
+When you change the code, edit the modules under ***R/*** and rebuild func.R with `Rscript tools/build_func.R` before running the tests - one of the test blocks checks that the committed func.R is exactly what the build produces.
 
 ## Changes
 

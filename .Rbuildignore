@@ -1,0 +1,8 @@
+^func\.R$
+^tools$
+^data-raw$
+^LICENSE$
+^pathway\.list\.xlsx$
+^mana\.Rproj$
+^\.gitignore$
+^CONTRIBUTING\.md$
